@@ -30,6 +30,15 @@
 
 完成APKは配布していません。自分でビルドしてください。
 
+前提条件：
+
+- JDK 17
+- Android SDK（Platform 35、Build-Tools、platform-tools の `adb`）。Android Studioを入れるとまとめて用意できます
+- 端末はAndroid 11（API 30）以上、USBデバッグ有効
+- 初回ビルドではGradleや依存ライブラリをダウンロードするため、インターネット接続が必要です
+
+Android Studioでこのフォルダを開いてビルドするか、コマンドラインで次を実行します。SDKの場所が見つからない場合は、Android Studioで一度開くか、`local.properties` に `sdk.dir=<Android SDKのパス>` を書いてください（このファイルはコミットしないでください）。
+
 ```sh
 ./gradlew testDebugUnitTest assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk

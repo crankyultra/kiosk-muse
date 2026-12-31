@@ -28,7 +28,16 @@ On devices with a different resolution or aspect ratio, the layout may shift sli
 
 ## Build and setup
 
-No prebuilt APK is distributed. Build it yourself:
+No prebuilt APK is distributed. Build it yourself.
+
+Prerequisites:
+
+- JDK 17
+- Android SDK (Platform 35, Build-Tools, and `adb` from platform-tools). Installing Android Studio sets these up together
+- A device running Android 11 (API 30) or later, with USB debugging enabled
+- Internet access for the first build, to download Gradle and dependencies
+
+Open this folder in Android Studio, or build from the command line. If the SDK location is not found, open the project in Android Studio once, or put `sdk.dir=<path to Android SDK>` in `local.properties` (do not commit that file).
 
 ```sh
 ./gradlew testDebugUnitTest assembleDebug
