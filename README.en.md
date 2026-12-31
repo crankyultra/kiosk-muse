@@ -28,7 +28,7 @@ On devices with a different resolution or aspect ratio, the layout may shift sli
 
 ## Build and setup
 
-No prebuilt APK is distributed, but you do not have to build it on a local computer. There are two ways:
+No prebuilt APK is distributed, but you do not have to build it on a local computer. There are three ways:
 
 ### Option 1: Build with GitHub Actions (no JDK or Android SDK install needed)
 
@@ -54,6 +54,14 @@ Open this folder in Android Studio, or build from the command line. If the SDK l
 ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+### Option 3: Ask your Muse to build it
+
+You can also give your Muse this repository's URL and ask it to build the APK and hand it to you. The author actually did this: Muse cloned the repository in its VM, set up JDK 17 and the Android SDK, and built the APK with `assembleDebug`.
+
+Depending on the Muse environment, setting up the toolchain or working around network restrictions may be necessary. An APK built by Muse may also have a different signing key from one built another way, in which case it cannot update over the old version. Do not give your SDK token to Muse; enter it directly on the device screen.
+
+### Setup
 
 1. Issue your own SDK token under Settings > SDK tokens at gadgets.muse.ai
 2. Enter the token on the device screen (never embed it in code or an APK)

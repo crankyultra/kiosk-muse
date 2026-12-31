@@ -28,7 +28,7 @@
 
 ## ビルドとセットアップ
 
-完成APKは配布していませんが、ビルドはローカルPCでなくてもできます。次の2つの方法があります。
+完成APKは配布していませんが、ビルドはローカルPCでなくてもできます。次の3つの方法があります。
 
 ### 方法1：GitHub Actionsでビルドする（JDKやAndroid SDKのインストール不要）
 
@@ -54,6 +54,14 @@ Android Studioでこのフォルダを開いてビルドするか、コマンド
 ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+### 方法3：自分のMuseにビルドしてもらう
+
+自分のMuseにこのリポジトリのURLを渡して、ビルドしてAPKを渡すよう頼む方法もあります。実際に、作者はMuseのVMでcloneしてJDK 17とAndroid SDKを用意し、`assembleDebug` でAPKを作れました。
+
+ただし、Museの環境によってはツールチェーンの用意やネットワーク制限の回避が必要になる場合があります。また、Museが作ったAPKは他の方法で作ったAPKと署名が違う場合があり、その場合は上書きできません。SDKトークンはMuseに渡さず、端末画面から直接入力してください。
+
+### セットアップ
 
 1. gadgets.muse.ai の Settings > SDK tokens で自分のSDKトークンを発行する
 2. トークンは端末画面から直接入力する（コードやAPKには埋め込まない）
