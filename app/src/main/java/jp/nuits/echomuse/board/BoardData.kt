@@ -1,5 +1,7 @@
 package jp.nuits.echomuse.board
 
+import jp.nuits.echomuse.L10n
+
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -112,20 +114,38 @@ data class BoardRegion(
     val warningUrl: String
         get() = "https://www.jma.go.jp/bosai/warning/data/r8/$prefCode.json"
 
+    /** layout36: overseas city (Open-Meteo instead of JMA).
+     *  prefCode carries "INTL:<code>", lat/lon are preset. */
+    val isInternational: Boolean
+        get() = prefCode.startsWith(INTL_PREFIX)
+
     /** Weekly panel heading: 週間予報（<prefecture><area>／気温は<point>）. */
     val heading: String
         get() {
+            if (isInternational) {
+                return L10n.t("週間予報（$prefName）", "Weekly forecast ($prefName)")
+            }
             val areaPart = if (areaCode == prefCode || areaName.isEmpty()) {
                 prefName
             } else {
                 prefName + areaName
             }
-            return if (tempPointName.isEmpty()) {
+            return if (L10n.english) {
+                if (tempPointName.isEmpty()) {
+                    "Weekly forecast ($areaPart)"
+                } else {
+                    "Weekly forecast ($areaPart / temps: $tempPointName)"
+                }
+            } else if (tempPointName.isEmpty()) {
                 "週間予報（$areaPart）"
             } else {
                 "週間予報（$areaPart／気温は$tempPointName）"
             }
         }
+
+    companion object {
+        const val INTL_PREFIX = "INTL:"
+    }
 }
 
 object BoardUrls {
@@ -141,9 +161,17 @@ object BoardUrls {
             "$stationCode/${ymd}_${"%02d".format(blockHour)}.json"
     }
 
-    fun openMeteoUrl(lat: Double, lon: Double): String =
+    fun openMeteoUrl(lat: Double, lon: Double, timezone: String = "Asia%2FTokyo"): String =
         "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
-            "&minutely_15=precipitation,weather_code&current=temperature_2m&timezone=Asia%2FTokyo&forecast_days=2"
+            "&minutely_15=precipitation,weather_code&current=temperature_2m&timezone=$timezone&forecast_days=2"
+
+    /** layout36: Open-Meteo daily forecast for an overseas
+     *  city (the JMA feeds cover Japan only). timezone=auto so
+     *  the daily rows follow the city's own date. */
+    fun openMeteoDailyUrl(lat: Double, lon: Double): String =
+        "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+            "&daily=weather_code,temperature_2m_max,temperature_2m_min" +
+            "&timezone=auto&forecast_days=7"
 
     fun geocodeUrl(cityName: String): String =
         "https://geocoding-api.open-meteo.com/v1/search?name=" +
@@ -632,26 +660,26 @@ fun buildPrecipText(body: String, now: LocalDateTime): String? {
     fun wet(i: Int): Boolean = amounts.optDouble(i, 0.0) > 0.0
     fun snow(i: Int): Boolean = codes != null && codes.optInt(i, -1) in SNOW_WMO_CODES
     val wetSlots = (idx until end).filter { wet(it) }
-    if (wetSlots.isEmpty()) return "2時間は雨も雪も降りません"
-    val word = if (snow(wetSlots.first())) "雪" else "雨"
+    if (wetSlots.isEmpty()) return L10n.t("2時間は雨も雪も降りません", "No rain or snow in the next 2 hours")
+    val word = if (snow(wetSlots.first())) L10n.t("雪", "snow") else L10n.t("雨", "rain")
     if (wetSlots.size == end - idx) {
-        return "この先2時間、${word}が降り続きます"
+        return L10n.t("この先2時間、${word}が降り続きます", "The $word will keep falling for the next 2 hours")
     }
     if (wet(idx)) {
         val firstDry = (idx + 1 until end).firstOrNull { !wet(it) } ?: return null
         val minutes = (firstDry - idx) * 15
         return if (minutes <= 15) {
-            "まもなく${word}がやみます"
+            L10n.t("まもなく${word}がやみます", "The $word will stop soon")
         } else {
-            "あと約${minutes}分で${word}がやみます"
+            L10n.t("あと約${minutes}分で${word}がやみます", "The $word will stop in about $minutes min")
         }
     }
     val firstWet = wetSlots.first()
     val minutes = (firstWet - idx) * 15
     return if (minutes <= 30) {
-        "まもなく${word}が降り始めます"
+        L10n.t("まもなく${word}が降り始めます", "$word will start soon".replaceFirstChar { it.uppercase() })
     } else {
-        "約${minutes}分後に${word}が降り始めます"
+        L10n.t("約${minutes}分後に${word}が降り始めます", "$word will start in about $minutes min".replaceFirstChar { it.uppercase() })
     }
 }
 
@@ -659,13 +687,13 @@ fun buildPrecipText(body: String, now: LocalDateTime): String? {
  *  (the icon kind drives it, so the wording stays consistent with
  *  the weekly panel's icons). */
 fun weatherText(code: String): String = when (weatherKind(code)) {
-    WeatherKind.SUN -> "晴れ"
-    WeatherKind.SUN_CLOUD -> "晴れ時々くもり"
-    WeatherKind.CLOUD_SUN -> "くもり時々晴れ"
-    WeatherKind.CLOUD -> "くもり"
-    WeatherKind.RAIN -> "雨"
-    WeatherKind.SNOW -> "雪"
-    WeatherKind.MIXED -> "雨か雪"
+    WeatherKind.SUN -> L10n.t("晴れ", "Sunny")
+    WeatherKind.SUN_CLOUD -> L10n.t("晴れ時々くもり", "Sunny, sometimes cloudy")
+    WeatherKind.CLOUD_SUN -> L10n.t("くもり時々晴れ", "Cloudy, sometimes sunny")
+    WeatherKind.CLOUD -> L10n.t("くもり", "Cloudy")
+    WeatherKind.RAIN -> L10n.t("雨", "Rain")
+    WeatherKind.SNOW -> L10n.t("雪", "Snow")
+    WeatherKind.MIXED -> L10n.t("雨か雪", "Rain or snow")
 }
 
 /** Current temperature from an Open-Meteo response body, rounded. */
@@ -791,4 +819,92 @@ fun parseAmedasDayExtremes(blockBodies: List<String>): Pair<Int, Int>? {
     }
     if (!found) return null
     return Math.round(max).toInt() to Math.round(min).toInt()
+}
+
+// ---------------------------------------------------------------------
+// layout36: overseas cities. The JMA feeds cover Japan only, so an
+// overseas selection rides the existing Open-Meteo fetch (already
+// used for the precipitation sentence / current temperature) plus
+// its daily forecast. Cities appear in the settings prefecture
+// list after the Japanese prefectures; area/city rows then have a
+// single entry (the city itself).
+// ---------------------------------------------------------------------
+
+data class IntlCity(
+    val code: String,
+    val nameJa: String,
+    val nameEn: String,
+    val lat: Double,
+    val lon: Double,
+)
+
+val INTL_CITIES = listOf(
+    IntlCity("NYC", "ニューヨーク（アメリカ）", "New York, USA", 40.7128, -74.0060),
+    IntlCity("LAX", "ロサンゼルス（アメリカ）", "Los Angeles, USA", 34.0522, -118.2437),
+    IntlCity("SFO", "サンフランシスコ（アメリカ）", "San Francisco, USA", 37.7749, -122.4194),
+    IntlCity("CHI", "シカゴ（アメリカ）", "Chicago, USA", 41.8781, -87.6298),
+    IntlCity("HNL", "ホノルル（ハワイ）", "Honolulu, Hawaii", 21.3099, -157.8581),
+    IntlCity("YVR", "バンクーバー（カナダ）", "Vancouver, Canada", 49.2827, -123.1207),
+    IntlCity("YYZ", "トロント（カナダ）", "Toronto, Canada", 43.6532, -79.3832),
+    IntlCity("LHR", "ロンドン（イギリス）", "London, UK", 51.5074, -0.1278),
+    IntlCity("CDG", "パリ（フランス）", "Paris, France", 48.8566, 2.3522),
+    IntlCity("BER", "ベルリン（ドイツ）", "Berlin, Germany", 52.5200, 13.4050),
+    IntlCity("AMS", "アムステルダム（オランダ）", "Amsterdam, Netherlands", 52.3676, 4.9041),
+    IntlCity("MAD", "マドリード（スペイン）", "Madrid, Spain", 40.4168, -3.7038),
+    IntlCity("FCO", "ローマ（イタリア）", "Rome, Italy", 41.9028, 12.4964),
+    IntlCity("ZRH", "チューリッヒ（スイス）", "Zurich, Switzerland", 47.3769, 8.5417),
+    IntlCity("DXB", "ドバイ（UAE）", "Dubai, UAE", 25.2048, 55.2708),
+    IntlCity("SIN", "シンガポール", "Singapore", 1.3521, 103.8198),
+    IntlCity("BKK", "バンコク（タイ）", "Bangkok, Thailand", 13.7563, 100.5018),
+    IntlCity("HKG", "香港", "Hong Kong", 22.3193, 114.1694),
+    IntlCity("TPE", "台北（台湾）", "Taipei, Taiwan", 25.0330, 121.5654),
+    IntlCity("ICN", "ソウル（韓国）", "Seoul, South Korea", 37.5665, 126.9780),
+    IntlCity("PVG", "上海（中国）", "Shanghai, China", 31.2304, 121.4737),
+    IntlCity("SYD", "シドニー（オーストラリア）", "Sydney, Australia", -33.8688, 151.2093),
+    IntlCity("AKL", "オークランド（ニュージーランド）", "Auckland, New Zealand", -36.8485, 174.7633),
+    IntlCity("GRU", "サンパウロ（ブラジル）", "Sao Paulo, Brazil", -23.5505, -46.6333),
+)
+
+/** Settings-list entries for the overseas cities (after the
+ *  Japanese prefectures), named in the current UI language. */
+fun intlCityOptions(): List<RegionOption> = INTL_CITIES.map {
+    RegionOption(BoardRegion.INTL_PREFIX + it.code, L10n.t(it.nameJa, it.nameEn))
+}
+
+fun intlCityByPrefCode(prefCode: String): IntlCity? =
+    INTL_CITIES.firstOrNull { BoardRegion.INTL_PREFIX + it.code == prefCode }
+
+/** WMO weather code -> the JMA-style code bands [weatherKind]
+ *  understands (100 sun / 101 sun-cloud / 200 cloud / 300 rain /
+ *  400 snow / 303 mixed). */
+fun wmoToBoardCode(wmo: Int): String = when (wmo) {
+    0 -> "100"
+    1 -> "101"
+    2 -> "201"
+    3, 45, 48 -> "200"
+    in SNOW_WMO_CODES -> "400"
+    56, 57, 66, 67 -> "303"
+    else -> "300"
+}
+
+/** Open-Meteo daily forecast -> up to 7 board days from the
+ *  first row (the city's today, timezone=auto). */
+fun parseOpenMeteoDaily(body: String): List<BoardDay> {
+    val daily = JSONObject(body).getJSONObject("daily")
+    val times = daily.getJSONArray("time")
+    val codes = daily.getJSONArray("weather_code")
+    val maxs = daily.getJSONArray("temperature_2m_max")
+    val mins = daily.getJSONArray("temperature_2m_min")
+    val out = ArrayList<BoardDay>()
+    for (i in 0 until minOf(times.length(), 7)) {
+        val date = LocalDate.parse(times.getString(i).substring(0, 10))
+        out += BoardDay(
+            dateLabel = "${date.dayOfMonth}日",
+            weekdayLabel = WEEKDAY_JA[date.dayOfWeek.value - 1],
+            weatherCode = wmoToBoardCode(codes.optInt(i, 3)),
+            tempMax = if (maxs.isNull(i)) null else Math.round(maxs.optDouble(i)).toInt(),
+            tempMin = if (mins.isNull(i)) null else Math.round(mins.optDouble(i)).toInt(),
+        )
+    }
+    return out
 }

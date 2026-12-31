@@ -11,6 +11,7 @@ import jp.nuits.echomuse.board.ipv4LiteralBytes
 import jp.nuits.echomuse.board.isPublicIpBytes
 import jp.nuits.echomuse.board.isPublicInetAddress
 import jp.nuits.echomuse.board.validateCalendarUrlsText
+import jp.nuits.echomuse.camera.PhotoQuality
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -335,6 +336,12 @@ data class DestinationView(
 data class SlideshowView(
     val sizesBytes: List<Long> = emptyList(),
     val pinnedIndex: Int = -1,
+    /** Base64 JPEG thumbnails aligned with [sizesBytes]
+     *  (null where one could not be made). Shown only on the
+     *  PIN-authenticated edit page. */
+    val thumbnailsBase64: List<String?> = emptyList(),
+    /** Current switch interval in seconds. */
+    val intervalSec: Int = SlideshowPolicy.DEFAULT_INTERVAL_SEC,
 ) {
     val count: Int get() = sizesBytes.size
     val totalBytes: Long get() = sizesBytes.sum()
@@ -349,6 +356,37 @@ fun slideAddMessage(result: SlideAddResult): String = when (result) {
     SlideAddResult.TOTAL_TOO_LARGE -> "容量の上限（合計30MB）に達しています"
     SlideAddResult.DECODE_FAILED -> "画像を読み込めませんでした"
 }
+
+/** layout28: camera / security settings shown on the edit
+ *  page — three independent quality systems (normal snapshot,
+ *  remote capture, security burst) plus the burst and
+ *  security-mode numbers. Intervals are tenths of a second. */
+data class CameraSettingsView(
+    val photoQuality: PhotoQuality = PhotoQuality.MAX,
+    val remotePhotoQuality: PhotoQuality = PhotoQuality.HIGH,
+    val remoteBurstCount: Int = 5,
+    val remoteBurstIntervalTenths: Int = 20,
+    val burstPhotoQuality: PhotoQuality = PhotoQuality.MEDIUM,
+    val burstCount: Int = 5,
+    val burstIntervalTenths: Int = 20,
+    val securityStartDelayMin: Int = 5,
+    val securityAlarmEnabled: Boolean = true,
+    val securitySensitivity: Int = 5,
+    val securityCooldownSec: Int = 60,
+    val securityDailyLimit: Int = 100,
+    /** layout34: read the reply to a normal snapshot photo
+     *  aloud on the device (speech.say). */
+    val photoReplySpeechEnabled: Boolean = true,
+)
+
+/** layout33: night-mode auto schedule shown on the edit page.
+ *  Times are minutes of day; the window may wrap midnight. */
+data class NightSettingsView(
+    val scheduleEnabled: Boolean = false,
+    val startMin: Int = 23 * 60,
+    val endMin: Int = 7 * 60,
+    val nightEnabled: Boolean = false,
+)
 
 /**
  * The pure request handler of the web setup page. [saveUrls]
@@ -382,6 +420,18 @@ class WebSetupCore(
     private val addPhoto: (ByteArray, CropAnchor) -> SlideAddResult = { _, _ -> SlideAddResult.BAD_FORMAT },
     private val deletePhotos: (List<Int>) -> Unit = {},
     private val pinPhoto: (Int?) -> Unit = {},
+    private val setSlideshowInterval: (Int) -> Boolean = { false },
+    /** layout28: current camera / security settings for the
+     *  edit page's camera section. */
+    private val cameraSettingsInfo: () -> CameraSettingsView = { CameraSettingsView() },
+    /** layout28: applies the whole camera settings form
+     *  (already range-validated here; the runtime clamps
+     *  again in its setters). */
+    private val applyCameraSettings: (CameraSettingsView) -> Boolean = { false },
+    /** layout33: current night-mode schedule for the edit page. */
+    private val nightSettingsInfo: () -> NightSettingsView = { NightSettingsView() },
+    /** layout33: applies the night schedule form. */
+    private val applyNightSettings: (NightSettingsView) -> Boolean = { false },
     private val detectionLogText: () -> String = { "" },
 ) {
     val expiresAtMs: Long get() = session.effectiveExpiresAtMs
@@ -412,6 +462,9 @@ class WebSetupCore(
             method == "POST" && path == "/save-dest" -> handleSaveDestination(form)
             method == "POST" && path == "/background-delete" -> handleDeletePhotos(form, multiForm)
             method == "POST" && path == "/background-pin" -> handlePinPhoto(form)
+            method == "POST" && path == "/background-interval" -> handleSlideshowInterval(form)
+            method == "POST" && path == "/camera-quality" -> handleCameraQuality(form)
+            method == "POST" && path == "/night-schedule" -> handleNightSchedule(form)
             method == "GET" || method == "POST" ->
                 page(404, "Not Found", noticePage("ページがありません", ""))
             else ->
@@ -625,6 +678,154 @@ class WebSetupCore(
         return page(200, "OK", editPage(error = null, notice = notice, prefill = currentUrlsText()))
     }
 
+    private fun handleSlideshowInterval(form: Map<String, String>): WebHttpResponse {
+        if (!session.authenticated) {
+            return page(403, "Forbidden", noticePage("先にPINを入力してください", ""))
+        }
+        if (!checkSaveToken(form)) {
+            return page(403, "Forbidden", noticePage("フォームが無効です", "開き直してください。"))
+        }
+        session.extendForPhotoWork(nowMs())
+        val sec = form["interval_sec"]?.toIntOrNull()
+        if (sec == null || sec !in SlideshowPolicy.INTERVAL_CHOICES_SEC ||
+            !setSlideshowInterval(sec)
+        ) {
+            return page(
+                200, "OK",
+                editPage(error = "切り替え間隔を設定できませんでした", prefill = currentUrlsText()),
+            )
+        }
+        return page(
+            200, "OK",
+            editPage(
+                error = null,
+                notice = "切り替え間隔を${intervalLabel(sec)}にしました",
+                prefill = currentUrlsText(),
+            ),
+        )
+    }
+
+    /** layout28: the camera / security settings form — three
+     *  independent quality systems plus burst counts,
+     *  intervals and the security-mode numbers. Every value
+     *  is range-checked here; anything invalid rejects the
+     *  whole form without touching the stored settings. */
+    private fun handleCameraQuality(form: Map<String, String>): WebHttpResponse {
+        if (!session.authenticated) {
+            return page(403, "Forbidden", noticePage("先にPINを入力してください", ""))
+        }
+        if (!checkSaveToken(form)) {
+            return page(403, "Forbidden", noticePage("フォームが無効です", "開き直してください。"))
+        }
+        fun quality(name: String): PhotoQuality? =
+            PhotoQuality.entries.firstOrNull { it.name == form[name] }
+        fun intIn(name: String, range: IntRange): Int? =
+            form[name]?.toIntOrNull()?.takeIf { it in range }
+        fun intervalTenths(name: String): Int? {
+            val sec = form[name]?.toDoubleOrNull() ?: return null
+            val tenths = kotlin.math.round(sec * 10).toInt()
+            return tenths.takeIf { it in 5..100 }
+        }
+        val photo = quality("photo_quality")
+        val remote = quality("remote_quality")
+        val burst = quality("burst_quality")
+        val remoteCount = intIn("remote_count", 1..20)
+        val remoteInterval = intervalTenths("remote_interval")
+        val burstCount = intIn("burst_count", 1..20)
+        val burstInterval = intervalTenths("burst_interval")
+        val delayMin = intIn("security_delay_min", 0..10)
+        val sensitivity = intIn("security_sensitivity", 1..10)
+        val cooldown = intIn("security_cooldown_sec", 10..600)
+        val dailyLimit = intIn("security_daily_limit", 10..500)
+        if (photo == null || remote == null || burst == null ||
+            remoteCount == null || remoteInterval == null ||
+            burstCount == null || burstInterval == null ||
+            delayMin == null || sensitivity == null ||
+            cooldown == null || dailyLimit == null
+        ) {
+            return page(
+                200, "OK",
+                editPage(error = "カメラ設定の値が範囲外です", prefill = currentUrlsText()),
+            )
+        }
+        val view = CameraSettingsView(
+            photoQuality = photo,
+            remotePhotoQuality = remote,
+            remoteBurstCount = remoteCount,
+            remoteBurstIntervalTenths = remoteInterval,
+            burstPhotoQuality = burst,
+            burstCount = burstCount,
+            burstIntervalTenths = burstInterval,
+            securityStartDelayMin = delayMin,
+            securityAlarmEnabled = form["security_alarm"] == "on",
+            securitySensitivity = sensitivity,
+            securityCooldownSec = cooldown,
+            securityDailyLimit = dailyLimit,
+            photoReplySpeechEnabled = form["photo_reply_speech"] == "on",
+        )
+        if (!applyCameraSettings(view)) {
+            return page(
+                200, "OK",
+                editPage(error = "カメラ設定を保存できませんでした", prefill = currentUrlsText()),
+            )
+        }
+        return page(
+            200, "OK",
+            editPage(
+                error = null,
+                notice = "カメラ・防犯の設定を保存しました",
+                prefill = currentUrlsText(),
+            ),
+        )
+    }
+
+    /** layout33: night-mode auto schedule form. Times come
+     *  from <input type="time"> ("HH:MM"); invalid values
+     *  reject the whole form. */
+    private fun handleNightSchedule(form: Map<String, String>): WebHttpResponse {
+        if (!session.authenticated) {
+            return page(403, "Forbidden", noticePage("先にPINを入力してください", ""))
+        }
+        if (!checkSaveToken(form)) {
+            return page(403, "Forbidden", noticePage("フォームが無効です", "開き直してください。"))
+        }
+        fun parseTime(name: String): Int? {
+            val raw = form[name]?.trim() ?: return null
+            val m = Regex("""^(\d{1,2}):(\d{2})$""").matchEntire(raw) ?: return null
+            val h = m.groupValues[1].toInt()
+            val min = m.groupValues[2].toInt()
+            if (h !in 0..23 || min !in 0..59) return null
+            return h * 60 + min
+        }
+        val start = parseTime("night_start")
+        val end = parseTime("night_end")
+        if (start == null || end == null) {
+            return page(
+                200, "OK",
+                editPage(error = "夜間モードの時刻が不正です", prefill = currentUrlsText()),
+            )
+        }
+        val view = NightSettingsView(
+            scheduleEnabled = form["night_schedule"] == "on",
+            startMin = start,
+            endMin = end,
+        )
+        if (!applyNightSettings(view)) {
+            return page(
+                200, "OK",
+                editPage(error = "夜間モードの設定を保存できませんでした", prefill = currentUrlsText()),
+            )
+        }
+        return page(
+            200, "OK",
+            editPage(
+                error = null,
+                notice = "夜間モードの自動切替を保存しました",
+                prefill = currentUrlsText(),
+            ),
+        )
+    }
+
     private fun handleAuth(form: Map<String, String>): WebHttpResponse {
         val token = form["token"] ?: ""
         if (!tokensEqual(token, session.formToken)) {
@@ -685,7 +886,7 @@ class WebSetupCore(
         session.rotateSaveToken(token)
         val tok = escapeHtml(token)
         val dest = currentDestination()
-        val currentDestLabel = dest.selectedLabel ?: DestinationPolicy.MAIN_LABEL
+        val currentDestLabel = dest.selectedLabel ?: DestinationPolicy.mainLabel()
         // Prefill priority: values from a value-filled link win
         // over the stored ones, so the link flow lands on a form
         // that only needs the save button.
@@ -705,12 +906,80 @@ class WebSetupCore(
             """.trimIndent()
         }
         val show = slideshowInfo()
+        val intervalOptions = SlideshowPolicy.INTERVAL_CHOICES_SEC.joinToString("") { sec ->
+            val sel = if (sec == show.intervalSec) " selected" else ""
+            "<option value=\"$sec\"$sel>${intervalLabel(sec)}</option>"
+        }
+        val cam = cameraSettingsInfo()
+        fun qualityOptions(current: PhotoQuality): String =
+            PhotoQuality.entries.joinToString("") { q ->
+                val sel = if (q == current) " selected" else ""
+                "<option value=\"${q.name}\"$sel>${q.label}（${q.detail}）</option>"
+            }
+        fun intervalText(tenths: Int): String = "${tenths / 10}.${tenths % 10}"
+        val alarmChecked = if (cam.securityAlarmEnabled) " checked" else ""
+        val speechChecked = if (cam.photoReplySpeechEnabled) " checked" else ""
+        val cameraQualityForm = """
+            <form method="post" action="/camera-quality">
+            <input type="hidden" name="token" value="$tok">
+            <p><strong>通常撮影</strong>（その場で「撮って」）<br>
+            画質：<select name="photo_quality">${qualityOptions(cam.photoQuality)}</select><br>
+            <label><input name="photo_reply_speech" type="checkbox" value="on"$speechChecked> 写真の返事をMuseの声で端末再生する（通常撮影のみ。防犯連写・遠隔撮影の返事は読み上げません）</label></p>
+            <p><strong>遠隔撮影</strong>（メインのスマホからの指示用）<br>
+            画質：<select name="remote_quality">${qualityOptions(cam.remotePhotoQuality)}</select><br>
+            連写枚数：<input name="remote_count" type="number" min="1" max="20" value="${cam.remoteBurstCount}" size="4"> 枚
+            間隔：<input name="remote_interval" type="number" min="0.5" max="10" step="0.5" value="${intervalText(cam.remoteBurstIntervalTenths)}" size="4"> 秒</p>
+            <p><strong>防犯モード連写</strong><br>
+            画質：<select name="burst_quality">${qualityOptions(cam.burstPhotoQuality)}</select><br>
+            連写枚数：<input name="burst_count" type="number" min="1" max="20" value="${cam.burstCount}" size="4"> 枚
+            間隔：<input name="burst_interval" type="number" min="0.5" max="10" step="0.5" value="${intervalText(cam.burstIntervalTenths)}" size="4"> 秒</p>
+            <p><strong>防犯モード</strong><br>
+            開始までの待ち時間：<input name="security_delay_min" type="number" min="0" max="10" value="${cam.securityStartDelayMin}" size="4"> 分（0で即開始）<br>
+            <label><input name="security_alarm" type="checkbox" value="on"$alarmChecked> 警報音声（連写中に「写真を撮影しています」と繰り返す。オフで静かに送信のみ）</label><br>
+            検知感度：<input name="security_sensitivity" type="number" min="1" max="10" value="${cam.securitySensitivity}" size="4">（1〜10、大きいほど敏感）<br>
+            検知クールダウン：<input name="security_cooldown_sec" type="number" min="10" max="600" step="10" value="${cam.securityCooldownSec}" size="5"> 秒<br>
+            1日の送信上限：<input name="security_daily_limit" type="number" min="10" max="500" step="10" value="${cam.securityDailyLimit}" size="5"> 枚</p>
+            <p><button type="submit">カメラ・防犯の設定を保存</button></p>
+            </form>
+            """.trimIndent()
+        val night = nightSettingsInfo()
+        fun nightTimeText(minutes: Int) = "%02d:%02d".format(minutes / 60, minutes % 60)
+        val nightChecked = if (night.scheduleEnabled) " checked" else ""
+        val nightForm = """
+            <form method="post" action="/night-schedule">
+            <input type="hidden" name="token" value="$tok">
+            <p>現在：<strong>${if (night.nightEnabled) "夜間モードON" else "夜間モードOFF"}</strong></p>
+            <p><label><input name="night_schedule" type="checkbox" value="on"$nightChecked> 時刻で自動切替する</label><br>
+            開始時刻：<input name="night_start" type="time" value="${nightTimeText(night.startMin)}">
+            終了時刻：<input name="night_end" type="time" value="${nightTimeText(night.endMin)}"></p>
+            <p>開始時刻に夜間モードをオン、終了時刻にオフにします（日をまたぐ設定も可）。手動で切り替えた場合は、次回の自動切替時刻までその状態が優先されます。</p>
+            <p><button type="submit">夜間モードの設定を保存</button></p>
+            </form>
+            """.trimIndent()
+        val intervalForm = """
+            <form method="post" action="/background-interval">
+            <input type="hidden" name="token" value="$tok">
+            <p>切り替え間隔：
+            <select name="interval_sec">$intervalOptions</select>
+            <button type="submit">間隔を設定</button></p>
+            </form>
+            """.trimIndent()
         val photoRows = show.sizesBytes.mapIndexed { i, bytes ->
             val kb = (bytes + 1023) / 1024
             val pinMark = if (i == show.pinnedIndex) "（固定中）" else ""
+            val thumb = show.thumbnailsBase64.getOrNull(i)
+            val img = if (thumb.isNullOrEmpty()) {
+                ""
+            } else {
+                "<img src=\"data:image/jpeg;base64,$thumb\" alt=\"写真 ${i + 1}\" " +
+                    "style=\"width:160px;max-width:100%;border-radius:8px;display:block;margin:0.3em 0\">"
+            }
             """
-            <p><label><input type="checkbox" name="del" value="$i"> 写真 ${i + 1}（${kb} KB）$pinMark</label>
-            <button type="submit" form="pinf" name="pin_index" value="$i">この写真に固定</button></p>
+            <div style="display:inline-block;vertical-align:top;margin:0 0.8em 1em 0;width:170px">
+            $img
+            <label><input type="checkbox" name="del" value="$i"> 写真 ${i + 1}（${kb} KB）$pinMark</label><br>
+            <button type="submit" form="pinf" name="pin_index" value="$i">この写真に固定</button>
+            </div>
             """.trimIndent()
         }.joinToString("\n")
         val photoSection = if (show.count == 0) {
@@ -764,7 +1033,13 @@ class WebSetupCore(
             <label><input type="radio" name="anchor" value="bottom"> 下寄せ</label></p>
             <p><button type="submit">写真を追加</button></p>
             </form>
+            $intervalForm
             $photoSection
+            <h2>カメラ・防犯の設定</h2>
+            <p>インカメラの画質は、通常撮影・遠隔撮影・防犯モード連写でそれぞれ別に選べます。容量は目安です。</p>
+            $cameraQualityForm
+            <h2>夜間モードの自動切替</h2>
+            $nightForm
             <h2>検知ログ</h2>
             <p>ウェイクワードの検知と通話の開始・終了を、端末内に常時記録しています（上限512KB、超えた分は古い順に消えます）。</p>
             <p><a href="/detection-log">検知ログをダウンロード（テキスト）</a></p>
@@ -812,6 +1087,12 @@ class WebSetupCore(
 
     private fun page(status: Int, reason: String, html: String): WebHttpResponse =
         WebHttpResponse(status, reason, html)
+
+    private fun intervalLabel(sec: Int): String = when {
+        sec < 60 -> "${sec}秒"
+        sec % 60 == 0 -> "${sec / 60}分"
+        else -> "${sec}秒"
+    }
 }
 
 /** The response head (status line + headers) for one response.
@@ -831,7 +1112,7 @@ internal fun webResponseHead(
         append("Content-Disposition: ").append(contentDisposition).append("\r\n")
     }
     append("Content-Length: ").append(bodyBytes).append("\r\n")
-    append("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\r\n")
+    append("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\r\n")
     append("X-Content-Type-Options: nosniff\r\n")
     append("X-Frame-Options: DENY\r\n")
     append("Referrer-Policy: no-referrer\r\n")

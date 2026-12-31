@@ -1,5 +1,6 @@
 package jp.nuits.echomuse.board
 
+import jp.nuits.echomuse.L10n
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -33,8 +34,16 @@ object DestinationPolicy {
     /** Labels are shown on the standby screen and in pickers. */
     const val MAX_LABEL_CHARS = 40
 
-    /** Display label used while no destination is selected. */
+    /** Display label used while no destination is selected
+     *  (Japanese UI). English UI shows [MAIN_LABEL_EN]; use
+     *  [mainLabel] / [displayLabel] so the label follows the
+     *  UI language. User-defined chat labels are never
+     *  translated. */
     const val MAIN_LABEL = "メイン"
+    const val MAIN_LABEL_EN = "Main"
+
+    /** The main-chat label in the current UI language. */
+    fun mainLabel(): String = L10n.t(MAIN_LABEL, MAIN_LABEL_EN)
 
     /** Fixed label for destinations created from the settings
      *  row's create button. The settings create flow asks for
@@ -43,16 +52,24 @@ object DestinationPolicy {
      *  on-device label only needs to be distinguishable, so
      *  duplicates get a number suffix (受付用2, 受付用3, ...). */
     const val GENERATED_LABEL_BASE = "受付用"
+    const val GENERATED_LABEL_BASE_EN = "Reception"
+
+    /** Base label for settings-created destinations in the
+     *  current UI language (layout37). Labels already saved
+     *  keep whatever language they were created in. */
+    fun generatedLabelBase(): String =
+        L10n.t(GENERATED_LABEL_BASE, GENERATED_LABEL_BASE_EN)
 
     /** The label for the next settings-created destination:
      *  [GENERATED_LABEL_BASE] itself while unused, otherwise
      *  the first free numbered variant. */
     fun nextGeneratedLabel(entries: List<ChatDestination>): String {
+        val base = generatedLabelBase()
         val used = entries.map { it.label }.toSet()
-        if (GENERATED_LABEL_BASE !in used) return GENERATED_LABEL_BASE
+        if (base !in used) return base
         var n = 2
-        while ("$GENERATED_LABEL_BASE$n" in used) n++
-        return "$GENERATED_LABEL_BASE$n"
+        while ("$base$n" in used) n++
+        return "$base$n"
     }
 
     /**
@@ -83,7 +100,7 @@ object DestinationPolicy {
 
     /** The label the standby screen shows for [selected]. */
     fun displayLabel(selected: ChatDestination?): String =
-        selected?.label ?: MAIN_LABEL
+        selected?.label ?: mainLabel()
 
     /**
      * Which transport a call takes. In SDK v0.1.0 only the

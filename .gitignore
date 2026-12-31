@@ -10,3 +10,5 @@ local.properties
 /.cache/
 /tools/interop/.venv/
 __pycache__/
+
+.kotlin/

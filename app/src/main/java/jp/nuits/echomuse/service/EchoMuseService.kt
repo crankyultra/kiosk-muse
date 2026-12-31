@@ -17,7 +17,10 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.CalendarContract
+import android.util.Base64
 import android.util.Log
+import org.json.JSONArray
 import android.view.Surface
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -45,6 +48,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import jp.nuits.echomuse.L10n
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
 import jp.nuits.echomuse.board.ActiveWarnings
 import jp.nuits.echomuse.board.AnniversarySnapshot
@@ -56,6 +60,8 @@ import jp.nuits.echomuse.board.BoardSnapshot
 import jp.nuits.echomuse.board.BoardUrls
 import jp.nuits.echomuse.board.CalEvent
 import jp.nuits.echomuse.board.CalendarFetchStatus
+import jp.nuits.echomuse.board.CalendarSource
+import jp.nuits.echomuse.board.DeviceCalendarStatus
 import jp.nuits.echomuse.board.ChatDestination
 import jp.nuits.echomuse.board.CropAnchor
 import jp.nuits.echomuse.board.DestinationPolicy
@@ -76,11 +82,15 @@ import jp.nuits.echomuse.board.applyBoardStaleness
 import jp.nuits.echomuse.board.boardHttpGet
 import jp.nuits.echomuse.board.buildPrecipText
 import jp.nuits.echomuse.board.infoIntervalMs
+import jp.nuits.echomuse.board.intlCityByPrefCode
+import jp.nuits.echomuse.board.intlCityOptions
+import jp.nuits.echomuse.board.parseOpenMeteoDaily
 import jp.nuits.echomuse.board.parseActiveWarnings
 import jp.nuits.echomuse.board.parseAnniversaryApiBody
 import jp.nuits.echomuse.board.parseAmedasDayExtremes
 import jp.nuits.echomuse.board.parseAmedasStationCode
 import jp.nuits.echomuse.board.parseCurrentTemp
+import jp.nuits.echomuse.board.mergeCalendarEvents
 import jp.nuits.echomuse.board.parseIcsEvents
 import jp.nuits.echomuse.board.parseAreaMaster
 import jp.nuits.echomuse.board.parseForecastAreas
@@ -90,6 +100,9 @@ import jp.nuits.echomuse.board.parseWarningCityCodes
 import jp.nuits.echomuse.board.parseWeeklyForecast
 import jp.nuits.echomuse.board.useAmedasActuals
 import jp.nuits.echomuse.BuildConfig
+import jp.nuits.echomuse.camera.CameraController
+import jp.nuits.echomuse.camera.PhotoQuality
+import jp.nuits.muse.protocol.sendImage
 import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.muse.audio.AndroidPcm24kTrack
 import jp.nuits.muse.audio.AndroidSoundPlayer
@@ -123,6 +136,8 @@ import jp.nuits.muse.video.AndroidH264SurfaceDecoder
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.muse.wakeword.PreRollFrameBuffer
 import jp.nuits.muse.wakeword.WakeSensitivity
+import jp.nuits.echomuse.web.CameraSettingsView
+import jp.nuits.echomuse.web.NightSettingsView
 import jp.nuits.echomuse.web.DestinationView
 import jp.nuits.echomuse.web.SlideshowView
 import jp.nuits.echomuse.web.WebSetupCore
@@ -177,7 +192,7 @@ data class EchoMuseUiState(
     val pairedUsername: String = "",
     val museName: String = "Muse",
     val linkConnected: Boolean = false,
-    val linkStatusText: String = "未ペアリング",
+    val linkStatusText: String = L10n.t("未ペアリング", "Not paired"),
     val pairingWindowOpen: Boolean = false,
     val pairingRemainingSec: Int = 0,
     val pairingStatusText: String = "",
@@ -191,10 +206,104 @@ data class EchoMuseUiState(
     val callPhase: CallPhase = CallPhase.IDLE,
     val transcriptText: String = "",
     val hangupSeconds: Int = 0,
+    /** Window (seconds) the countdown frame sweeps over: the
+     *  smaller of the frame lead setting and the effective
+     *  silence limit, so the sweep starts full. 0 = no frame. */
+    val hangupWindowSec: Int = 0,
+    /** Exact silence-hangup deadline (elapsedRealtime) while the
+     *  countdown is published, else 0. The frame sweep derives
+     *  its fraction from this fixed deadline instead of
+     *  reconstructing an end from the rounded-up whole seconds,
+     *  which made the sweep shrink and grow as the rounding
+     *  phase drifted between updates. */
+    val hangupDeadlineElapsedMs: Long = 0L,
     val sessionLimitSec: Int = 300,
+    /** Silence auto-hangup seconds (settings slider); 0 = never. */
+    val silenceTimeoutSec: Int = 15,
+    /** Countdown frame lead: show the frame from this many
+     *  seconds before the silence hangup; 0 = never show it. */
+    val countdownFrameLeadSec: Int = 5,
+    /** Countdown frame stroke width in dp. */
+    val countdownFrameWidthDp: Int = 9,
+    /** Countdown frame color (ARGB). */
+    val countdownFrameColor: Int = 0xFFFFD38A.toInt(),
     val callEndsAtElapsedMs: Long = 0L,
     val pinnedNotice: String = "",
     val nightDimEnabled: Boolean = false,
+    /** layout33: night-mode auto schedule. When enabled, night
+     *  dim turns on at [nightStartMin] and off at [nightEndMin]
+     *  (minutes of day; the window may wrap past midnight). A
+     *  manual toggle wins until the next schedule edge. */
+    val nightScheduleEnabled: Boolean = false,
+    val nightStartMin: Int = 23 * 60,
+    val nightEndMin: Int = 7 * 60,
+    /** layout25: front-camera "Muse見て" toggle (top-left
+     *  button). Default OFF and persisted; while off the camera
+     *  is never opened and camera commands are refused with an
+     *  on-screen note. */
+    val cameraEnabled: Boolean = false,
+    /** layout25: camera preview overlay is up (stage 1 of the
+     *  two-stage capture; the shutter is a second request). */
+    val cameraPreviewActive: Boolean = false,
+    /** layout25: transient camera status line (撮るよ / 撮影中 /
+     *  送信中 / 完了 / 失敗 / オフ案内) shown as a banner over
+     *  standby and call screens. Empty = hidden. */
+    val cameraStatusText: String = "",
+    /** layout28: quality step for the normal camera.snapshot
+     *  photo. Default MAX (the layout25 behaviour). */
+    val photoQuality: PhotoQuality = PhotoQuality.MAX,
+    /** layout28/29: quality / burst settings for remote
+     *  capture (camera.remote, "take a photo from my main
+     *  phone"), independent of the normal snapshot and the
+     *  security burst. */
+    val remotePhotoQuality: PhotoQuality = PhotoQuality.HIGH,
+    val remoteBurstCount: Int = 5,
+    /** Burst interval in tenths of a second (20 = 2.0s). */
+    val remoteBurstIntervalTenths: Int = 20,
+    /** layout28: quality / burst settings for security-mode
+     *  motion bursts, independent of the other two. Default
+     *  MEDIUM (roughly 200-400 KB per frame), 5 shots, 2.0s
+     *  apart. */
+    val burstPhotoQuality: PhotoQuality = PhotoQuality.MEDIUM,
+    val burstCount: Int = 5,
+    val burstIntervalTenths: Int = 20,
+    /** layout28 security mode: minutes to wait after starting
+     *  before motion detection arms (0 = immediately). */
+    val securityStartDelayMin: Int = 5,
+    /** layout28: spoken alarm while a security burst is being
+     *  captured/sent. Off = silent burst only (pet watching). */
+    val securityAlarmEnabled: Boolean = true,
+    /** layout28: motion sensitivity 1 (least) .. 10 (most). */
+    val securitySensitivity: Int = 5,
+    /** layout28: seconds after a burst during which new
+     *  motion is ignored. */
+    val securityCooldownSec: Int = 60,
+    /** layout28: max security photos sent per calendar day. */
+    val securityDailyLimit: Int = 100,
+    /** layout28: security mode is waiting to arm or watching.
+     *  Drives the top-right shield button and the banner. */
+    val securityActive: Boolean = false,
+    /** layout28: persistent security banner line while active
+     *  (開始まであと… / 監視中 / 送信中). Empty = inactive. */
+    val securityStatusText: String = "",
+    /** layout29: remote-operation banner (遠隔でカメラを
+     *  オンにしました / 遠隔撮影中 i/N). Takes precedence
+     *  over the security and camera banners so a remote
+     *  action is always visible on the device screen.
+     *  Empty = hidden. */
+    val remoteStatusText: String = "",
+    /** layout34: speak the destination chat's reply to a
+     *  normal camera.snapshot photo aloud on the device
+     *  (speech.say). Default ON; security-burst and
+     *  remote-capture replies are never spoken. */
+    val photoReplySpeechEnabled: Boolean = true,
+    /** layout36: UI language. false = Japanese (default), true = English. */
+    val englishUi: Boolean = false,
+    /** layout34: banner while a photo reply is being read
+     *  aloud (🔊 …読み上げ中). Empty = hidden. Outranks the
+     *  other banners so the speaking state is always
+     *  visible during the call. */
+    val speechStatusText: String = "",
     val kioskEnabled: Boolean = true,
     val wakeDiagLogEnabled: Boolean = true,
     val boardEnabled: Boolean = true,
@@ -214,7 +323,7 @@ data class EchoMuseUiState(
      *  as always). The chat ID itself never enters the UI state;
      *  it stays in the runtime's preferences only, exactly like
      *  the ICS addresses. */
-    val destLabel: String = DestinationPolicy.MAIN_LABEL,
+    val destLabel: String = DestinationPolicy.mainLabel(),
     /** How many destination entries are saved (settings row). */
     val destEntryCount: Int = 0,
     /** Standby background slideshow: stored photo count. Zero
@@ -228,20 +337,33 @@ data class EchoMuseUiState(
     val slideshowPinnedIndex: Int = -1,
     /** Transition pattern between slideshow photos. */
     val slideshowTransition: SlideTransition = SlideTransition.CROSSFADE,
+    /** Seconds each slideshow photo stays (web setup page). */
+    val slideshowIntervalSec: Int = SlideshowPolicy.DEFAULT_INTERVAL_SEC,
+    /** Call caption text scale in percent (settings row). */
+    val captionScalePercent: Int = 100,
     /** True when at least one calendar ICS address is configured. */
     val calendarIcsSet: Boolean = false,
-    /** Events parsed from the configured ICS feeds (display window:
-     *  today and tomorrow). Cleared when unconfigured, and when the
-     *  fetch state turns FAILED (never succeeded, or the last
-     *  success is over BOARD_STALE_MS old) so stale events are
-     *  never shown next to the 取得失敗 row. */
+    /** Which source(s) feed the calendar card: ICS feeds, the
+     *  device's synced calendars, or both merged. */
+    val calendarSource: CalendarSource = CalendarSource.ICS,
+    /** Read state of the device's synced calendars (settings row;
+     *  also drives the card message when it is the only source). */
+    val deviceCalendarStatus: DeviceCalendarStatus = DeviceCalendarStatus.UNKNOWN,
+    /** Events from the selected source(s), merged and de-duplicated
+     *  (display window: today and tomorrow). Cleared when
+     *  unconfigured, and when the fetch state turns FAILED (never
+     *  succeeded, or the last success is over BOARD_STALE_MS old)
+     *  so stale events are never shown next to the 取得失敗 row. */
     val calendarEvents: List<CalEvent> = emptyList(),
-    /** Fetch state of the calendar feeds; drives the card's
-     *  four-way display (hidden when NOT_CONFIGURED or PENDING,
-     *  取得失敗 when FAILED, 今日の予定無し or the events when OK).
-     *  PENDING lasts only until the first refresh after start or
-     *  a settings change resolves to OK or FAILED. */
+    /** Fetch state of the selected source(s); drives the card's
+     *  display (hidden when NOT_CONFIGURED or PENDING, 取得失敗 or
+     *  [calendarMessage] when FAILED, 今日の予定無し or the events
+     *  when OK). PENDING lasts only until the first refresh after
+     *  start or a settings change resolves to OK or FAILED. */
     val calendarFetchStatus: CalendarFetchStatus = CalendarFetchStatus.NOT_CONFIGURED,
+    /** Explanatory card row for a FAILED state that is not a plain
+     *  fetch failure (device permission missing / no calendar). */
+    val calendarMessage: String? = null,
     /** Phone mode (set by MainActivity on portrait phones): the
      *  foreground gate below applies and kiosk pinning is skipped. */
     val phoneMode: Boolean = false,
@@ -305,6 +427,11 @@ object EchoMuseRuntime {
     private const val TAG = "EchoMuse"
     private val runtimeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         Log.e(TAG, "Unhandled background coroutine exception", throwable)
+        // layout35: also leave a CRASH line in the detection
+        // log; background-loop failures after an update used
+        // to vanish into logcat only, so the settings log
+        // viewer showed nothing for a post-update crash.
+        recordCrash("background", throwable)
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + runtimeExceptionHandler)
     private val _state = MutableStateFlow(EchoMuseUiState())
@@ -387,6 +514,16 @@ object EchoMuseRuntime {
     private var calendarLastTryMs: Long = 0L
     @Volatile
     private var calendarLastOkMs: Long = 0L
+    /** Per-source calendar results; publishCalendarState merges
+     *  the selected ones into the UI state. */
+    @Volatile
+    private var icsEventsCache: List<CalEvent> = emptyList()
+    @Volatile
+    private var icsStatusCache: CalendarFetchStatus = CalendarFetchStatus.NOT_CONFIGURED
+    @Volatile
+    private var deviceEventsCache: List<CalEvent> = emptyList()
+    @Volatile
+    private var deviceStatusCache: DeviceCalendarStatus = DeviceCalendarStatus.UNKNOWN
 
     /** Warning result currently published on the board (mirrors the
      *  warning fields of the state snapshot) and the differing raw
@@ -425,6 +562,27 @@ object EchoMuseRuntime {
     private var falseAcceptProbe: FalseAcceptPolicy.Probe? = null
     @Volatile
     private var falseAcceptProbeGen: Long = 0L
+    /** App-owned silence policy inputs (see the watchdog in
+     *  startVoiceCall): last mic voice-level frame and last
+     *  busy (Muse speaking/thinking) moment, elapsedRealtime. */
+    @Volatile
+    private var lastCallVoiceMs: Long = 0L
+    /** Consecutive voice-level mic frames (40ms each); silence
+     *  resets only on sustained voice, not a single click. */
+    @Volatile
+    private var callVoiceFrameStreak: Int = 0
+    @Volatile
+    private var lastCallBusyMs: Long = 0L
+    /** When the server reported the user started speaking
+     *  (elapsedRealtime), or 0. While set, the silence watchdog
+     *  treats the user as still talking, so a long utterance
+     *  does not run the countdown down mid-speech. Cleared when
+     *  the phase leaves LISTENING (turn submitted / Muse busy)
+     *  or after a cap, in case no turn ever follows. */
+    @Volatile
+    private var userSpeechStartedMs: Long = 0L
+    @Volatile
+    private var lastReplyWasQuestion: Boolean = false
 
     private data class PendingEndCall(
         val ownerKey: String,
@@ -503,12 +661,21 @@ object EchoMuseRuntime {
 
     private const val DEVICE_GUIDE_MD = """# Amazon Echo Show 5 (2nd Gen)
 
-A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x480 touchscreen, dual-microphone array, speaker, and local Hey Muse wake-word detection.
+Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchscreen, dual mics, speaker.
 
-- Supports hands-free realtime voice conversations and live captions on screen.
-- Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
-- Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
-- Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds)."""
+- Voice: hands-free realtime conversation, live captions, Hey Muse wake word.
+- `echomuse.health`: sdk_version, uptime, memory, wake-word status. `display.card`: pin/clear a short note on the standby screen. `sound.play`: play an MP3 from this VM (max 512 KiB, 30s).
+- Camera "look at this" (only when user wants to show something: 「見て」「これ見て」「撮って」「これ何？」): `camera.preview` to frame it, then on 「撮って」 again `camera.snapshot` (pass question as `message`); photo posts to destination chat. 「やめて」=`camera.cancel`. Never open camera uninvited.
+- Photo reply voice (写真の返事): reply to a `camera.snapshot` photo goes to destination chat, but this device's voice call cannot see it. So ALSO speak it on device in YOUR OWN Muse voice: check `camera.status` photo_reply_speech_enabled is ON (OFF = do not play), synthesize Japanese MP3 with your TTS at standard speed 100, in your own speaking voice (default; do NOT specify another voice such as Aria), play via `sound.play` (MP3, <=512KiB, <=30s; long reply = short spoken summary, details in chat). Only if synthesis/playback fails, fall back to `speech.say` (device TTS). Normal snapshots only: NEVER speak replies to security-burst (防犯連写) or `camera.remote` (遠隔撮影) photos.
+- Photo search (Googleレンズ風): when asked 「調べて」about a snapshot, do not stop at describing it. If product name/model/text is identifiable, web-search or shopping-search it; put price/links/sources in chat with links, speak only a short result. If unidentifiable, say so.
+- Security (防犯): 「防犯モードにして」「行ってきます」=`security.start` (optional `wait_minutes`); motion sends burst photos to destination chat; watch continues after call ends. 「ただいま」「防犯切って」=`security.stop`. Works remotely too.
+- Remote capture (遠隔撮影): 「部屋の写真送って」from main phone/away = `camera.remote` (silent burst, remote settings; optional `message`/`count`/`interval_seconds`), security on or off. Claim success only after photos arrive.
+- Camera-off flow: if preview/snapshot/remote/security.start fails `camera_off`, do NOT silently give up or enable. Ask 「カメラがオフになってるよ。オンにしようか？」, wait for OK, then `camera.enable` and retry. User may also press the top-right camera button. Order: confirm -> enable -> execute.
+- `camera.enable` / `camera.set_enabled` flip toggle remotely (banner + red button on device). `camera_permission` failure = user must tap camera button on device once first. Never enable without user intent.
+- Status: 「キオスクのカメラどうなってる？」-> `camera.status` first, answer from real values, do not guess.
+- Remote settings: `camera.settings.update` with only changed fields (normal/remote/security_quality=最高/高/中/低, remote/security burst_count & interval_seconds, security_start_delay_minutes, security_alarm_enabled, security_sensitivity, security_cooldown_seconds, security_daily_limit). Confirm from returned values.
+- Night mode (夜間モード): 「夜間モードにして/切って」=`night.set` (enabled); auto on/off schedule = `night.schedule.update` (enabled, start_time/end_time "HH:MM"); 「夜間モードどうなってる？」=`night.status` first.
+- Mic (マイク): 「マイクオン/オフにして」=`mic.set` (enabled); 「マイクどうなってる？」=`mic.status` first. Hardware mute cannot be released remotely."""
 
     fun initialize(context: Context) {
         val ctx = context.applicationContext
@@ -522,8 +689,24 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 firstInit = true
             }
         }
-        refreshStateFromDisk()
-        loadPersistedPrefs()
+        installCrashHandler()
+        // layout33: initialize() runs on the main thread from
+        // both the activity and the foreground service; a disk
+        // / prefs failure here used to crash the process on
+        // every start. Guard each step and keep going so the
+        // background loops still start.
+        try {
+            refreshStateFromDisk()
+        } catch (e: Exception) {
+            Log.e(TAG, "refreshStateFromDisk failed", e)
+            recordCrash("init-refresh", e)
+        }
+        try {
+            loadPersistedPrefs()
+        } catch (e: Exception) {
+            Log.e(TAG, "loadPersistedPrefs failed", e)
+            recordCrash("init-prefs", e)
+        }
         if (firstInit) {
             // Detection log marker: one line per process
             // start, so the log visibly stays alive even in a
@@ -537,7 +720,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 ),
             )
         }
-        ensureBackgroundLoops()
+        try {
+            ensureBackgroundLoops()
+        } catch (e: Exception) {
+            Log.e(TAG, "ensureBackgroundLoops failed", e)
+            recordCrash("init-loops", e)
+        }
     }
 
     // Small persisted UI preferences (session limit / wake sensitivity / kiosk),
@@ -547,6 +735,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     private const val KEY_WAKE_SENSITIVITY = "wake_sensitivity"
     private const val KEY_KIOSK_ENABLED = "kiosk_enabled"
     private const val KEY_DIAG_LOG_ENABLED = "diag_log_enabled"
+    private const val KEY_NIGHT_SCHEDULE_ENABLED = "night_schedule_enabled"
+    private const val KEY_NIGHT_START_MIN = "night_start_min"
+    private const val KEY_NIGHT_END_MIN = "night_end_min"
     private const val KEY_BOARD_ENABLED = "board_enabled"
     private const val KEY_BOARD_PREF_CODE = "board_pref_code"
     private const val KEY_BOARD_PREF_NAME = "board_pref_name"
@@ -560,9 +751,65 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     private const val KEY_BOARD_LON = "board_lon"
     private const val KEY_BOARD_GEO_CITY = "board_geo_city"
     private const val KEY_CALENDAR_ICS_URLS = "calendar_ics_urls"
+    private const val KEY_CALENDAR_SOURCE = "calendar_source"
     private const val KEY_DESTINATION = "destination_chats"
     private const val KEY_SLIDESHOW_MANIFEST = "slideshow_manifest"
     private const val KEY_SLIDESHOW_TRANSITION = "slideshow_transition"
+    private const val KEY_SLIDESHOW_INTERVAL_SEC = "slideshow_interval_sec"
+    private const val KEY_CAPTION_SCALE_PERCENT = "caption_scale_percent"
+    private const val KEY_SILENCE_TIMEOUT_SEC = "silence_timeout_sec"
+    private const val KEY_COUNTDOWN_FRAME_LEAD_SEC = "countdown_frame_lead_sec"
+    private const val KEY_COUNTDOWN_FRAME_WIDTH_DP = "countdown_frame_width_dp"
+    private const val KEY_COUNTDOWN_FRAME_COLOR = "countdown_frame_color"
+    private const val KEY_ANNIVERSARY_DATE = "anniversary_date"
+    private const val KEY_CAMERA_ENABLED = "camera_enabled"
+    private const val KEY_PHOTO_REPLY_SPEECH_ENABLED = "photo_reply_speech_enabled"
+    private const val KEY_ENGLISH_UI = "english_ui"
+    private const val KEY_CAMERA_PHOTO_QUALITY = "camera_photo_quality"
+    private const val KEY_CAMERA_BURST_QUALITY = "camera_burst_photo_quality"
+    private const val KEY_CAMERA_REMOTE_QUALITY = "camera_remote_photo_quality"
+    private const val KEY_REMOTE_BURST_COUNT = "remote_burst_count"
+    private const val KEY_REMOTE_BURST_INTERVAL_TENTHS = "remote_burst_interval_tenths"
+    private const val KEY_BURST_COUNT = "security_burst_count"
+    private const val KEY_BURST_INTERVAL_TENTHS = "security_burst_interval_tenths"
+    private const val KEY_SECURITY_START_DELAY_MIN = "security_start_delay_min"
+    private const val KEY_SECURITY_ALARM_ENABLED = "security_alarm_enabled"
+    private const val KEY_SECURITY_SENSITIVITY = "security_sensitivity"
+    private const val KEY_SECURITY_COOLDOWN_SEC = "security_cooldown_sec"
+    private const val KEY_SECURITY_DAILY_LIMIT = "security_daily_limit"
+    private const val KEY_SECURITY_SENT_DATE = "security_sent_date"
+    private const val KEY_SECURITY_SENT_COUNT = "security_sent_count"
+    // layout28 camera / security setting ranges (settings sliders).
+    const val BURST_COUNT_MIN = 1
+    const val BURST_COUNT_MAX = 20
+    const val BURST_INTERVAL_MIN_TENTHS = 5
+    const val BURST_INTERVAL_MAX_TENTHS = 100
+    const val SECURITY_START_DELAY_MAX_MIN = 10
+    const val SECURITY_SENSITIVITY_MIN = 1
+    const val SECURITY_SENSITIVITY_MAX = 10
+    const val SECURITY_COOLDOWN_MIN_SEC = 10
+    const val SECURITY_COOLDOWN_MAX_SEC = 600
+    const val SECURITY_DAILY_LIMIT_MIN = 10
+    const val SECURITY_DAILY_LIMIT_MAX = 500
+    private const val KEY_ANNIVERSARY_ITEMS = "anniversary_items"
+    private const val KEY_ANNIVERSARY_ENGLISH = "anniversary_english"
+    // Slider ranges (layout11). The old chip choices (caption
+    // 70/85/100/115/130, silence 7/15/30/60/0) all fall inside
+    // these ranges, so saved values carry over unchanged.
+    const val CAPTION_SCALE_MIN_PERCENT = 50
+    const val CAPTION_SCALE_MAX_PERCENT = 200
+    const val SILENCE_TIMEOUT_MIN_SEC = 3
+    const val SILENCE_TIMEOUT_MAX_SEC = 120
+    const val COUNTDOWN_FRAME_LEAD_MAX_SEC = 30
+    const val COUNTDOWN_FRAME_WIDTH_MIN_DP = 3
+    const val COUNTDOWN_FRAME_WIDTH_MAX_DP = 24
+    val COUNTDOWN_FRAME_COLORS = listOf(
+        0xFFFFD38A.toInt(), // 黄 (default)
+        0xFFF59E0B.toInt(), // 橙
+        0xFFEF4444.toInt(), // 赤
+        0xFFF472B6.toInt(), // ピンク
+        0xFF38BDF8.toInt(), // 青
+    )
     private const val AREA_MASTER_FILE = "jma_area_master.json"
     private const val AMEDAS_TABLE_FILE = "jma_amedas_table.json"
     private const val SLIDESHOW_DIR = "standby_photos"
@@ -575,6 +822,15 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val p = prefs() ?: return
         val limit = p.getInt(KEY_SESSION_LIMIT_SEC, 300)
             .takeIf { it in SESSION_LIMIT_CHOICES_SEC } ?: 300
+        val silenceTimeout = p.getInt(KEY_SILENCE_TIMEOUT_SEC, 15).let {
+            if (it == 0) 0 else it.coerceIn(SILENCE_TIMEOUT_MIN_SEC, SILENCE_TIMEOUT_MAX_SEC)
+        }
+        val frameLead = p.getInt(KEY_COUNTDOWN_FRAME_LEAD_SEC, 5)
+            .coerceIn(0, COUNTDOWN_FRAME_LEAD_MAX_SEC)
+        val frameWidth = p.getInt(KEY_COUNTDOWN_FRAME_WIDTH_DP, 9)
+            .coerceIn(COUNTDOWN_FRAME_WIDTH_MIN_DP, COUNTDOWN_FRAME_WIDTH_MAX_DP)
+        val frameColor = p.getInt(KEY_COUNTDOWN_FRAME_COLOR, COUNTDOWN_FRAME_COLORS[0])
+            .takeIf { it in COUNTDOWN_FRAME_COLORS } ?: COUNTDOWN_FRAME_COLORS[0]
         val sensitivity = try {
             WakeSensitivity.valueOf(p.getString(KEY_WAKE_SENSITIVITY, null) ?: WakeSensitivity.DEFAULT.name)
         } catch (_: Exception) {
@@ -582,7 +838,40 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         val kiosk = p.getBoolean(KEY_KIOSK_ENABLED, true)
         val diagLog = p.getBoolean(KEY_DIAG_LOG_ENABLED, true)
+        val nightSchedule = p.getBoolean(KEY_NIGHT_SCHEDULE_ENABLED, false)
+        val nightStart = p.getInt(KEY_NIGHT_START_MIN, 23 * 60).coerceIn(0, 1439)
+        val nightEnd = p.getInt(KEY_NIGHT_END_MIN, 7 * 60).coerceIn(0, 1439)
         val board = p.getBoolean(KEY_BOARD_ENABLED, true)
+        val camera = p.getBoolean(KEY_CAMERA_ENABLED, false)
+        val photoReplySpeech = p.getBoolean(KEY_PHOTO_REPLY_SPEECH_ENABLED, true)
+        val englishUi = p.getBoolean(KEY_ENGLISH_UI, false)
+        L10n.english = englishUi
+        val photoQuality = PhotoQuality.parse(
+            p.getString(KEY_CAMERA_PHOTO_QUALITY, null), PhotoQuality.MAX,
+        )
+        val burstPhotoQuality = PhotoQuality.parse(
+            p.getString(KEY_CAMERA_BURST_QUALITY, null), PhotoQuality.MEDIUM,
+        )
+        val remotePhotoQuality = PhotoQuality.parse(
+            p.getString(KEY_CAMERA_REMOTE_QUALITY, null), PhotoQuality.HIGH,
+        )
+        val remoteBurstCount = p.getInt(KEY_REMOTE_BURST_COUNT, 5)
+            .coerceIn(BURST_COUNT_MIN, BURST_COUNT_MAX)
+        val remoteBurstInterval = p.getInt(KEY_REMOTE_BURST_INTERVAL_TENTHS, 20)
+            .coerceIn(BURST_INTERVAL_MIN_TENTHS, BURST_INTERVAL_MAX_TENTHS)
+        val burstCount = p.getInt(KEY_BURST_COUNT, 5)
+            .coerceIn(BURST_COUNT_MIN, BURST_COUNT_MAX)
+        val burstInterval = p.getInt(KEY_BURST_INTERVAL_TENTHS, 20)
+            .coerceIn(BURST_INTERVAL_MIN_TENTHS, BURST_INTERVAL_MAX_TENTHS)
+        val securityDelay = p.getInt(KEY_SECURITY_START_DELAY_MIN, 5)
+            .coerceIn(0, SECURITY_START_DELAY_MAX_MIN)
+        val securityAlarm = p.getBoolean(KEY_SECURITY_ALARM_ENABLED, true)
+        val securitySensitivity = p.getInt(KEY_SECURITY_SENSITIVITY, 5)
+            .coerceIn(SECURITY_SENSITIVITY_MIN, SECURITY_SENSITIVITY_MAX)
+        val securityCooldown = p.getInt(KEY_SECURITY_COOLDOWN_SEC, 60)
+            .coerceIn(SECURITY_COOLDOWN_MIN_SEC, SECURITY_COOLDOWN_MAX_SEC)
+        val securityDailyLimit = p.getInt(KEY_SECURITY_DAILY_LIMIT, 100)
+            .coerceIn(SECURITY_DAILY_LIMIT_MIN, SECURITY_DAILY_LIMIT_MAX)
         // Board region: absent keys mean "not selected" (the default);
         // the board shows nothing until the user picks a region.
         val prefCode = p.getString(KEY_BOARD_PREF_CODE, null)
@@ -603,9 +892,50 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             )
         }
         val calendarSet = !p.getString(KEY_CALENDAR_ICS_URLS, null).isNullOrBlank()
+        val calendarSource = try {
+            CalendarSource.valueOf(p.getString(KEY_CALENDAR_SOURCE, null) ?: CalendarSource.ICS.name)
+        } catch (_: Exception) {
+            CalendarSource.ICS
+        }
+        // layout22: restore today's anniversary snapshot from
+        // disk so the card survives a process restart (app
+        // update) instead of staying hidden until the next
+        // Wikipedia fetch completes. Only today's cache is
+        // restored; a stale date is dropped, never shown.
+        val annivCacheDate = p.getString(KEY_ANNIVERSARY_DATE, "") ?: ""
+        val annivCacheItems = if (annivCacheDate == LocalDate.now().toString() &&
+            p.getBoolean(KEY_ANNIVERSARY_ENGLISH, false) == englishUi
+        ) {
+            try {
+                val arr = JSONArray(p.getString(KEY_ANNIVERSARY_ITEMS, "[]") ?: "[]")
+                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { t -> t.isNotEmpty() } }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+        icsStatusCache = if (calendarSet) {
+            CalendarFetchStatus.PENDING
+        } else {
+            CalendarFetchStatus.NOT_CONFIGURED
+        }
         _state.update {
-            it.copy(sessionLimitSec = limit, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog, boardEnabled = board, boardRegion = region, calendarIcsSet = calendarSet,
-                calendarFetchStatus = if (calendarSet) CalendarFetchStatus.PENDING else CalendarFetchStatus.NOT_CONFIGURED)
+            it.copy(sessionLimitSec = limit, silenceTimeoutSec = silenceTimeout, countdownFrameLeadSec = frameLead, countdownFrameWidthDp = frameWidth, countdownFrameColor = frameColor, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog, boardEnabled = board, nightScheduleEnabled = nightSchedule, nightStartMin = nightStart, nightEndMin = nightEnd, cameraEnabled = camera, photoReplySpeechEnabled = photoReplySpeech, englishUi = englishUi, photoQuality = photoQuality, burstPhotoQuality = burstPhotoQuality,
+                remotePhotoQuality = remotePhotoQuality, remoteBurstCount = remoteBurstCount,
+                remoteBurstIntervalTenths = remoteBurstInterval, burstCount = burstCount,
+                burstIntervalTenths = burstInterval, securityStartDelayMin = securityDelay,
+                securityAlarmEnabled = securityAlarm, securitySensitivity = securitySensitivity,
+                securityCooldownSec = securityCooldown, securityDailyLimit = securityDailyLimit,
+                boardRegion = region, calendarIcsSet = calendarSet,
+                anniversaries = if (annivCacheItems.isNotEmpty() && it.anniversaries.items.isEmpty()) AnniversarySnapshot(annivCacheItems, annivCacheDate) else it.anniversaries,
+                calendarSource = calendarSource,
+                calendarFetchStatus = when (calendarSource) {
+                    CalendarSource.ICS -> icsStatusCache
+                    // Resolved by the first refresh (board loop /
+                    // foreground); hidden only until then.
+                    CalendarSource.DEVICE, CalendarSource.BOTH -> CalendarFetchStatus.PENDING
+                })
         }
         // Destination chats + background slideshow. Only counts
         // and the selected label reach the state; IDs stay in the
@@ -614,6 +944,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val destSelected = destEntries.firstOrNull { it.id == destSelectedId }
         val manifest = loadSlideshowManifest()
         val transition = SlideTransition.parse(p.getString(KEY_SLIDESHOW_TRANSITION, null))
+        val intervalSec = p.getInt(KEY_SLIDESHOW_INTERVAL_SEC, SlideshowPolicy.DEFAULT_INTERVAL_SEC)
+            .takeIf { it in SlideshowPolicy.INTERVAL_CHOICES_SEC }
+            ?: SlideshowPolicy.DEFAULT_INTERVAL_SEC
         _state.update {
             it.copy(
                 destLabel = DestinationPolicy.displayLabel(destSelected),
@@ -621,6 +954,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 slideshowCount = manifest.entries.size,
                 slideshowPinnedIndex = manifest.pinnedIndex(),
                 slideshowTransition = transition,
+                slideshowIntervalSec = intervalSec,
+                captionScalePercent = p.getInt(KEY_CAPTION_SCALE_PERCENT, 100)
+                    .coerceIn(CAPTION_SCALE_MIN_PERCENT, CAPTION_SCALE_MAX_PERCENT),
             )
         }
         diagLog(
@@ -667,6 +1003,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         _state.update { it.copy(hasMicPermission = hasMic) }
         if (hasMic) {
             ensureAudioLoop()
+        }
+        // Foreground / permission-result hook: re-read the device
+        // calendar so a just-granted READ_CALENDAR (or a just-added
+        // account sync) shows up without waiting for the board loop.
+        // No permission is ever requested from here.
+        if (_state.value.calendarSource != CalendarSource.ICS) {
+            launchCalendarRefresh()
         }
     }
 
@@ -775,11 +1118,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 pinnedNotice = if (sameOwner) prev.pinnedNotice else "",
                 transcriptText = if (sameOwner) prev.transcriptText else "",
                 linkStatusText = if (pairing == null) {
-                    "未ペアリング"
+                    L10n.t("未ペアリング", "Not paired")
                 } else if (effectiveConnected) {
-                    "$effectiveName 接続済み"
+                    L10n.t("$effectiveName 接続済み", "Connected to $effectiveName")
                 } else {
-                    "$effectiveName 接続待機中"
+                    L10n.t("$effectiveName 接続待機中", "Waiting to connect to $effectiveName")
                 },
                 errorSeverity = if (pairing != null && prev.errorSeverity == ErrorSeverity.AUTH_REQUIRED) ErrorSeverity.NONE else prev.errorSeverity,
                 errorMessage = if (pairing != null && prev.errorSeverity == ErrorSeverity.AUTH_REQUIRED) "" else prev.errorMessage,
@@ -845,7 +1188,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         diagLog("Diag: wakeAdminSuspended -> " + suspended)
     }
 
-    // ---- Calendar card (ICS feeds) ----
+    // ---- Calendar card (ICS feeds / device calendars) ----
 
     /** The configured ICS addresses (one per line in the settings
      *  dialog). The addresses are secrets (anyone holding one can
@@ -885,20 +1228,112 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         prefs()?.edit()?.putString(KEY_CALENDAR_ICS_URLS, urls.joinToString("\n"))?.apply()
         calendarLastOkMs = 0L
         calendarLastTryMs = 0L
-        _state.update {
-            it.copy(
-                calendarIcsSet = urls.isNotEmpty(),
-                calendarEvents = emptyList(),
-                calendarFetchStatus = if (urls.isEmpty()) {
-                    CalendarFetchStatus.NOT_CONFIGURED
-                } else {
-                    CalendarFetchStatus.PENDING
-                },
-            )
+        icsEventsCache = emptyList()
+        icsStatusCache = if (urls.isEmpty()) {
+            CalendarFetchStatus.NOT_CONFIGURED
+        } else {
+            CalendarFetchStatus.PENDING
         }
+        publishCalendarState()
         diagLog("Diag: Calendar ICS urls -> " + urls.size + " feed(s)")
         launchCalendarRefresh()
         return true
+    }
+
+    /** Selects which calendar source(s) feed the card. Both the
+     *  ICS addresses and the device-calendar reading stay
+     *  configured either way; BOTH merges with duplicates removed.
+     *  Selecting DEVICE/BOTH does not itself request the
+     *  READ_CALENDAR permission — the settings screen asks when
+     *  the user taps the source or the permission button. */
+    fun setCalendarSource(source: CalendarSource) {
+        if (_state.value.calendarSource == source) {
+            launchCalendarRefresh()
+            return
+        }
+        prefs()?.edit()?.putString(KEY_CALENDAR_SOURCE, source.name)?.apply()
+        _state.update { it.copy(calendarSource = source) }
+        publishCalendarState()
+        diagLog("Diag: Calendar source -> " + source.name)
+        launchCalendarRefresh()
+    }
+
+    /** Merges the per-source caches for the selected source into
+     *  the UI state. One healthy source is enough to show events:
+     *  in BOTH mode a missing device permission or a failed ICS
+     *  fetch never hides the other source's events (the settings
+     *  row still reports each source's state). */
+    private fun publishCalendarState() {
+        val source = _state.value.calendarSource
+        val icsSet = calendarIcsUrls().isNotEmpty()
+        var events: List<CalEvent> = emptyList()
+        var status = CalendarFetchStatus.NOT_CONFIGURED
+        var message: String? = null
+        when (source) {
+            CalendarSource.ICS -> {
+                events = icsEventsCache
+                status = icsStatusCache
+            }
+            CalendarSource.DEVICE -> {
+                when (deviceStatusCache) {
+                    DeviceCalendarStatus.OK -> {
+                        events = deviceEventsCache
+                        status = CalendarFetchStatus.OK
+                    }
+                    DeviceCalendarStatus.UNKNOWN ->
+                        status = CalendarFetchStatus.PENDING
+                    DeviceCalendarStatus.NO_PERMISSION -> {
+                        status = CalendarFetchStatus.FAILED
+                        message = L10n.t("カレンダーの許可が必要です", "Calendar permission needed")
+                    }
+                    DeviceCalendarStatus.NO_CALENDAR -> {
+                        status = CalendarFetchStatus.FAILED
+                        message = L10n.t("端末カレンダーがありません", "No device calendar")
+                    }
+                    DeviceCalendarStatus.FAILED ->
+                        status = CalendarFetchStatus.FAILED
+                }
+            }
+            CalendarSource.BOTH -> {
+                val icsOk = icsStatusCache == CalendarFetchStatus.OK
+                val deviceOk = deviceStatusCache == DeviceCalendarStatus.OK
+                when {
+                    icsOk || deviceOk -> {
+                        events = mergeCalendarEvents(
+                            listOf(
+                                if (icsOk) icsEventsCache else emptyList(),
+                                if (deviceOk) deviceEventsCache else emptyList(),
+                            ),
+                        )
+                        status = CalendarFetchStatus.OK
+                    }
+                    icsStatusCache == CalendarFetchStatus.PENDING ||
+                        deviceStatusCache == DeviceCalendarStatus.UNKNOWN ->
+                        status = CalendarFetchStatus.PENDING
+                    else -> {
+                        status = CalendarFetchStatus.FAILED
+                        message = when {
+                            !icsSet &&
+                                deviceStatusCache == DeviceCalendarStatus.NO_PERMISSION ->
+                                L10n.t("カレンダーの許可が必要です", "Calendar permission needed")
+                            !icsSet &&
+                                deviceStatusCache == DeviceCalendarStatus.NO_CALENDAR ->
+                                L10n.t("端末カレンダーがありません", "No device calendar")
+                            else -> null
+                        }
+                    }
+                }
+            }
+        }
+        _state.update {
+            it.copy(
+                calendarIcsSet = icsSet,
+                deviceCalendarStatus = deviceStatusCache,
+                calendarEvents = events,
+                calendarFetchStatus = status,
+                calendarMessage = message,
+            )
+        }
     }
 
     // ---- Destination side chat ----
@@ -995,6 +1430,17 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
     /** Back to the main chat; the saved entries are kept. */
     fun clearDestination() = selectDestination(null)
+
+    /** Deletes a saved destination entry for good. If it was the
+     *  selected one, the selection falls back to the main chat.
+     *  (clearDestination only unselects; the entry stays.) */
+    fun deleteDestination(id: String) {
+        val (entries, selectedId) = loadDestination()
+        val next = entries.filter { it.id != id }
+        if (next.size == entries.size) return
+        persistDestination(next, if (selectedId == id) null else selectedId)
+        diagLog("Diag: Destination deleted (entries=" + next.size + ")")
+    }
 
     /** Cycles the selection: main → each saved entry in order →
      *  main. Used by the settings row's switch button. */
@@ -1095,9 +1541,15 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             BitmapFactory.Options().apply { inSampleSize = sample },
         ) ?: return SlideAddResult.DECODE_FAILED
         return try {
-            val dm = appContext?.resources?.displayMetrics
-            val targetW = dm?.widthPixels?.takeIf { it > 0 } ?: decoded.width
-            val targetH = dm?.heightPixels?.takeIf { it > 0 } ?: decoded.height
+            // Crop to 2:1 regardless of the orientation at
+            // upload time: that is the aspect of both surfaces
+            // the photo actually fills (the portrait hero card
+            // and the landscape canvas). Cropping to a portrait
+            // phone screen stored a narrow slice that showed
+            // hugely zoomed in the hero and landscape alike
+            // (layout17).
+            val targetW = 1920
+            val targetH = 960
             val rect = SlideshowPolicy.coverCrop(decoded.width, decoded.height, targetW, targetH, anchor)
             val cropped = Bitmap.createBitmap(decoded, rect.x, rect.y, rect.width, rect.height)
             val (scaledW, scaledH) = SlideshowPolicy.scaledSize(cropped.width, cropped.height)
@@ -1167,6 +1619,77 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         _state.update { it.copy(slideshowTransition = transition) }
     }
 
+    /** Sets the slideshow switch interval (web setup page).
+     *  Only the listed choices are accepted. */
+    fun setSlideshowIntervalSec(sec: Int): Boolean {
+        if (sec !in SlideshowPolicy.INTERVAL_CHOICES_SEC) return false
+        prefs()?.edit()?.putInt(KEY_SLIDESHOW_INTERVAL_SEC, sec)?.apply()
+        _state.update { it.copy(slideshowIntervalSec = sec) }
+        return true
+    }
+
+    /** Sets the call caption text scale (settings slider). */
+    fun setCaptionScalePercent(percent: Int) {
+        val clamped = percent.coerceIn(CAPTION_SCALE_MIN_PERCENT, CAPTION_SCALE_MAX_PERCENT)
+        if (_state.value.captionScalePercent == clamped) return
+        prefs()?.edit()?.putInt(KEY_CAPTION_SCALE_PERCENT, clamped)?.apply()
+        _state.update { it.copy(captionScalePercent = clamped) }
+    }
+
+    /** Sets when the countdown frame appears (settings slider);
+     *  0 = never show the frame. */
+    fun setCountdownFrameLeadSec(sec: Int) {
+        val clamped = sec.coerceIn(0, COUNTDOWN_FRAME_LEAD_MAX_SEC)
+        if (_state.value.countdownFrameLeadSec == clamped) return
+        prefs()?.edit()?.putInt(KEY_COUNTDOWN_FRAME_LEAD_SEC, clamped)?.apply()
+        _state.update { it.copy(countdownFrameLeadSec = clamped) }
+    }
+
+    /** Sets the countdown frame stroke width (settings slider). */
+    fun setCountdownFrameWidthDp(dp: Int) {
+        val clamped = dp.coerceIn(COUNTDOWN_FRAME_WIDTH_MIN_DP, COUNTDOWN_FRAME_WIDTH_MAX_DP)
+        if (_state.value.countdownFrameWidthDp == clamped) return
+        prefs()?.edit()?.putInt(KEY_COUNTDOWN_FRAME_WIDTH_DP, clamped)?.apply()
+        _state.update { it.copy(countdownFrameWidthDp = clamped) }
+    }
+
+    /** Sets the countdown frame color (settings chips). */
+    fun setCountdownFrameColor(color: Int) {
+        if (color !in COUNTDOWN_FRAME_COLORS) return
+        if (_state.value.countdownFrameColor == color) return
+        prefs()?.edit()?.putInt(KEY_COUNTDOWN_FRAME_COLOR, color)?.apply()
+        _state.update { it.copy(countdownFrameColor = color) }
+    }
+
+    /** Base64 JPEG thumbnail (~320px wide) of one stored photo
+     *  for the PIN-authenticated web setup page; null on any
+     *  failure. Photo bytes never reach logs. */
+    fun slideshowThumbnailBase64(index: Int): String? {
+        val file = slideshowPhotoFile(index) ?: return null
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= 320) sample *= 2
+            val decoded = BitmapFactory.decodeFile(
+                file.absolutePath,
+                BitmapFactory.Options().apply { inSampleSize = sample },
+            ) ?: return null
+            val scaled = if (decoded.width > 320) {
+                val h = maxOf(1, decoded.height * 320 / decoded.width)
+                Bitmap.createScaledBitmap(decoded, 320, h, true)
+            } else {
+                decoded
+            }
+            val out = ByteArrayOutputStream()
+            if (!scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)) return null
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /** Cycles the transition pattern through all choices,
      *  including RANDOM. */
     fun cycleSlideshowTransition() {
@@ -1223,11 +1746,65 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 SlideshowView(
                     sizesBytes = manifest.entries.map { it.bytes },
                     pinnedIndex = manifest.pinnedIndex(),
+                    thumbnailsBase64 = manifest.entries.indices.map {
+                        slideshowThumbnailBase64(it)
+                    },
+                    intervalSec = _state.value.slideshowIntervalSec,
                 )
             },
             addPhoto = { bytes, anchor -> addSlideshowPhoto(bytes, anchor) },
             deletePhotos = { indices -> deleteSlideshowPhotos(indices) },
             pinPhoto = { index -> setSlideshowPinned(index) },
+            setSlideshowInterval = { sec -> setSlideshowIntervalSec(sec) },
+            cameraSettingsInfo = {
+                val st = _state.value
+                CameraSettingsView(
+                    photoQuality = st.photoQuality,
+                    remotePhotoQuality = st.remotePhotoQuality,
+                    remoteBurstCount = st.remoteBurstCount,
+                    remoteBurstIntervalTenths = st.remoteBurstIntervalTenths,
+                    burstPhotoQuality = st.burstPhotoQuality,
+                    burstCount = st.burstCount,
+                    burstIntervalTenths = st.burstIntervalTenths,
+                    securityStartDelayMin = st.securityStartDelayMin,
+                    securityAlarmEnabled = st.securityAlarmEnabled,
+                    securitySensitivity = st.securitySensitivity,
+                    securityCooldownSec = st.securityCooldownSec,
+                    securityDailyLimit = st.securityDailyLimit,
+                    photoReplySpeechEnabled = st.photoReplySpeechEnabled,
+                )
+            },
+            applyCameraSettings = { view ->
+                setPhotoQuality(view.photoQuality)
+                setRemotePhotoQuality(view.remotePhotoQuality)
+                setRemoteBurstCount(view.remoteBurstCount)
+                setRemoteBurstIntervalTenths(view.remoteBurstIntervalTenths)
+                setBurstPhotoQuality(view.burstPhotoQuality)
+                setBurstCount(view.burstCount)
+                setBurstIntervalTenths(view.burstIntervalTenths)
+                setSecurityStartDelayMin(view.securityStartDelayMin)
+                setSecurityAlarmEnabled(view.securityAlarmEnabled)
+                setSecuritySensitivity(view.securitySensitivity)
+                setSecurityCooldownSec(view.securityCooldownSec)
+                setSecurityDailyLimit(view.securityDailyLimit)
+                setPhotoReplySpeechEnabled(view.photoReplySpeechEnabled)
+                true
+            },
+            nightSettingsInfo = {
+                val st = _state.value
+                NightSettingsView(
+                    scheduleEnabled = st.nightScheduleEnabled,
+                    startMin = st.nightStartMin,
+                    endMin = st.nightEndMin,
+                    nightEnabled = st.nightDimEnabled,
+                )
+            },
+            applyNightSettings = { view ->
+                setNightStartMin(view.startMin)
+                setNightEndMin(view.endMin)
+                setNightScheduleEnabled(view.scheduleEnabled)
+                true
+            },
             detectionLogText = { detectionLogText() },
         )
         val server = WebSetupServer(core) { reason -> onWebSetupClosed(reason) }
@@ -1239,7 +1816,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 webSetupUrl = url,
                 webSetupLogUrl = url + "detection-log?t=" + session.downloadToken,
                 webSetupRemainingSec = (WebSetupPolicy.SESSION_MS / 1000L).toInt(),
-                webSetupStatusText = "受付中",
+                webSetupStatusText = L10n.t("受付中", "Listening"),
             )
         }
         server.start()
@@ -1425,20 +2002,22 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
+    /** Refreshes the selected calendar source(s) and republishes
+     *  the merged card state. ICS fetches keep their 10-minute
+     *  throttle unless forced; the device calendar is a local
+     *  provider query and is re-read every time. */
     private fun refreshCalendar(force: Boolean = false) {
+        val source = _state.value.calendarSource
+        if (source != CalendarSource.DEVICE) refreshIcsCalendar(force)
+        if (source != CalendarSource.ICS) refreshDeviceCalendar()
+        publishCalendarState()
+    }
+
+    private fun refreshIcsCalendar(force: Boolean) {
         val urls = calendarIcsUrls()
         if (urls.isEmpty()) {
-            if (_state.value.calendarEvents.isNotEmpty() || _state.value.calendarIcsSet ||
-                _state.value.calendarFetchStatus != CalendarFetchStatus.NOT_CONFIGURED
-            ) {
-                _state.update {
-                    it.copy(
-                        calendarEvents = emptyList(),
-                        calendarIcsSet = false,
-                        calendarFetchStatus = CalendarFetchStatus.NOT_CONFIGURED,
-                    )
-                }
-            }
+            icsEventsCache = emptyList()
+            icsStatusCache = CalendarFetchStatus.NOT_CONFIGURED
             return
         }
         val nowMs = System.currentTimeMillis()
@@ -1467,29 +2046,128 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         if (anyOk) {
             calendarLastOkMs = nowMs
-            val sorted = merged.sortedWith(compareBy({ it.startMs }, { it.summary }))
-            if (sorted != _state.value.calendarEvents ||
-                _state.value.calendarFetchStatus != CalendarFetchStatus.OK
-            ) {
-                _state.update {
-                    it.copy(calendarEvents = sorted, calendarFetchStatus = CalendarFetchStatus.OK)
-                }
-            }
-            diagLog("Diag: Calendar updated events=" + sorted.size)
+            icsEventsCache = mergeCalendarEvents(listOf(merged))
+            icsStatusCache = CalendarFetchStatus.OK
+            diagLog("Diag: Calendar ICS updated events=" + icsEventsCache.size)
         } else if (calendarLastOkMs == 0L ||
             nowMs - calendarLastOkMs > BOARD_STALE_MS
         ) {
-            if (_state.value.calendarEvents.isNotEmpty() ||
-                _state.value.calendarFetchStatus != CalendarFetchStatus.FAILED
-            ) {
-                _state.update {
-                    it.copy(
-                        calendarEvents = emptyList(),
-                        calendarFetchStatus = CalendarFetchStatus.FAILED,
+            icsEventsCache = emptyList()
+            icsStatusCache = CalendarFetchStatus.FAILED
+            diagLog("Diag: Calendar fetch failed: card shows failure")
+        }
+    }
+
+    /**
+     * Reads today/tomorrow from the device's synced calendars via
+     * CalendarProvider. Instances expands recurring events;
+     * BEGIN/END are epoch instants (the provider applies each
+     * event's timezone), except all-day events, which are stored
+     * as UTC-midnight dates and are re-anchored to local dates
+     * here so they line up with the ICS all-day form (and merge
+     * de-duplication). Only visible calendars are read. Account
+     * names and event titles are never logged — counts only.
+     */
+    private fun refreshDeviceCalendar() {
+        val ctx = appContext
+        if (ctx == null) {
+            deviceStatusCache = DeviceCalendarStatus.FAILED
+            return
+        }
+        if (ctx.checkSelfPermission(android.Manifest.permission.READ_CALENDAR) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            deviceEventsCache = emptyList()
+            deviceStatusCache = DeviceCalendarStatus.NO_PERMISSION
+            return
+        }
+        try {
+            val resolver = ctx.contentResolver
+            val calendarIds = ArrayList<Long>()
+            resolver.query(
+                CalendarContract.Calendars.CONTENT_URI,
+                arrayOf(CalendarContract.Calendars._ID),
+                CalendarContract.Calendars.VISIBLE + " = 1",
+                null,
+                null,
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    calendarIds += cursor.getLong(0)
+                }
+            } ?: run {
+                deviceEventsCache = emptyList()
+                deviceStatusCache = DeviceCalendarStatus.FAILED
+                return
+            }
+            if (calendarIds.isEmpty()) {
+                deviceEventsCache = emptyList()
+                deviceStatusCache = DeviceCalendarStatus.NO_CALENDAR
+                diagLog("Diag: Device calendar: no visible calendar")
+                return
+            }
+            val zone = ZoneId.systemDefault()
+            val today = LocalDate.now(zone)
+            val windowStart = today.minusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+            val windowEnd = today.plusDays(2).atStartOfDay(zone).toInstant().toEpochMilli()
+            val uri = CalendarContract.Instances.CONTENT_URI.buildUpon()
+                .appendPath(windowStart.toString())
+                .appendPath(windowEnd.toString())
+                .build()
+            val placeholders = calendarIds.joinToString(",") { "?" }
+            val events = ArrayList<CalEvent>()
+            resolver.query(
+                uri,
+                arrayOf(
+                    CalendarContract.Instances.TITLE,
+                    CalendarContract.Instances.BEGIN,
+                    CalendarContract.Instances.END,
+                    CalendarContract.Instances.ALL_DAY,
+                ),
+                CalendarContract.Instances.CALENDAR_ID + " IN (" + placeholders + ")",
+                calendarIds.map { it.toString() }.toTypedArray(),
+                CalendarContract.Instances.BEGIN + " ASC",
+            )?.use { cursor ->
+                while (cursor.moveToNext() && events.size < 200) {
+                    val title = cursor.getString(0)?.trim().orEmpty()
+                    var beginMs = cursor.getLong(1)
+                    var endMs = cursor.getLong(2)
+                    val allDay = cursor.getInt(3) != 0
+                    if (allDay) {
+                        val utc = ZoneId.of("UTC")
+                        val startDate = java.time.Instant.ofEpochMilli(beginMs)
+                            .atZone(utc).toLocalDate()
+                        var endDate = java.time.Instant.ofEpochMilli(endMs)
+                            .atZone(utc).toLocalDate()
+                        if (!endDate.isAfter(startDate)) endDate = startDate.plusDays(1)
+                        beginMs = startDate.atStartOfDay(zone).toInstant().toEpochMilli()
+                        endMs = endDate.atStartOfDay(zone).toInstant().toEpochMilli()
+                    }
+                    if (endMs < beginMs) endMs = beginMs
+                    events += CalEvent(
+                        startMs = beginMs,
+                        endMs = endMs,
+                        summary = title.ifEmpty { "（タイトルなし）" },
+                        allDay = allDay,
                     )
                 }
+            } ?: run {
+                deviceEventsCache = emptyList()
+                deviceStatusCache = DeviceCalendarStatus.FAILED
+                return
             }
-            diagLog("Diag: Calendar fetch failed: card shows failure")
+            deviceEventsCache = mergeCalendarEvents(listOf(events))
+            deviceStatusCache = DeviceCalendarStatus.OK
+            diagLog(
+                "Diag: Device calendar updated calendars=" + calendarIds.size +
+                    " events=" + deviceEventsCache.size,
+            )
+        } catch (e: SecurityException) {
+            deviceEventsCache = emptyList()
+            deviceStatusCache = DeviceCalendarStatus.NO_PERMISSION
+        } catch (e: Exception) {
+            Log.w(TAG, "Device calendar read failed", e)
+            deviceEventsCache = emptyList()
+            deviceStatusCache = DeviceCalendarStatus.FAILED
         }
     }
 
@@ -1507,8 +2185,26 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         prefs()?.edit()?.putInt(KEY_SESSION_LIMIT_SEC, sec)?.apply()
     }
 
+    fun setSilenceTimeoutSec(sec: Int) {
+        val clamped = if (sec == 0) 0
+            else sec.coerceIn(SILENCE_TIMEOUT_MIN_SEC, SILENCE_TIMEOUT_MAX_SEC)
+        if (_state.value.silenceTimeoutSec == clamped) return
+        _state.update { it.copy(silenceTimeoutSec = clamped) }
+        prefs()?.edit()?.putInt(KEY_SILENCE_TIMEOUT_SEC, clamped)?.apply()
+    }
+
     fun toggleSoftwareMicMuted() {
-        _state.update { it.copy(softwareMicMuted = !it.softwareMicMuted) }
+        setSoftwareMicMuted(!_state.value.softwareMicMuted)
+    }
+
+    /** layout33: software mic mute setter shared by the
+     *  top-right mic button and the mic.set device command.
+     *  The standby mic icon / talk pill follow the state, so
+     *  a remote flip is visible on the device screen. */
+    fun setSoftwareMicMuted(muted: Boolean) {
+        if (_state.value.softwareMicMuted != muted) {
+            _state.update { it.copy(softwareMicMuted = muted) }
+        }
         diagLog("Diag: softwareMicMuted -> " + _state.value.softwareMicMuted)
     }
 
@@ -1581,25 +2277,74 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             idx + 1 < options.size -> options[idx + 1]
             else -> null
         }
-        if (next == null) {
-            if (current != null) applyBoardRegion(null)
+        selectBoardRegionPref(next)
+    }
+
+    /** Selects a prefecture from the settings list (null = not
+     *  selected). Area/city reset to the first candidates, the
+     *  same defaults the old cycle button used. */
+    fun selectBoardRegionPref(option: RegionOption?) {
+        if (option == null) {
+            if (_state.value.boardRegion != null) applyBoardRegion(null)
+            return
+        }
+        val intl = intlCityByPrefCode(option.code)
+        if (intl != null) {
+            applyBoardRegion(
+                BoardRegion(
+                    prefCode = option.code,
+                    prefName = option.name,
+                    areaCode = option.code,
+                    areaName = "",
+                    cityCode = intl.code,
+                    cityName = L10n.t(intl.nameJa, intl.nameEn),
+                    lat = intl.lat,
+                    lon = intl.lon,
+                )
+            )
             return
         }
         val master = areaMasterCache
-        val areas = master?.officeAreas?.get(next.code).orEmpty()
-        val area = areas.firstOrNull() ?: RegionOption(next.code, next.name)
+        val areas = master?.officeAreas?.get(option.code).orEmpty()
+        val area = areas.firstOrNull() ?: RegionOption(option.code, option.name)
         val cities = master?.areaCities?.get(area.code).orEmpty()
         val city = cities.firstOrNull() ?: RegionOption("", "")
         applyBoardRegion(
             BoardRegion(
-                prefCode = next.code,
-                prefName = next.name,
+                prefCode = option.code,
+                prefName = option.name,
                 areaCode = area.code,
                 areaName = area.name,
                 cityCode = city.code,
                 cityName = city.name,
             )
         )
+    }
+
+    /** Area candidates for the current prefecture, straight from
+     *  the area master when loaded so the settings list is correct
+     *  immediately after a prefecture change (state options only
+     *  refresh with the next board fetch). */
+    fun boardAreaOptionsForCurrent(): List<RegionOption> {
+        val current = _state.value.boardRegion ?: return emptyList()
+        if (current.isInternational) return listOf(RegionOption(current.areaCode, current.prefName))
+        return areaMasterCache?.officeAreas?.get(current.prefCode)
+            ?: _state.value.boardAreaOptions
+    }
+
+    /** City candidates for the current forecast area; see
+     *  [boardAreaOptionsForCurrent]. */
+    fun boardCityOptionsForCurrent(): List<RegionOption> {
+        val current = _state.value.boardRegion ?: return emptyList()
+        if (current.isInternational) return listOf(RegionOption(current.cityCode, current.cityName))
+        return areaMasterCache?.areaCities?.get(current.areaCode)
+            ?: _state.value.boardCityOptions
+    }
+
+    /** Kicks a board refresh when the region candidate lists have
+     *  not been loaded yet (settings list opened too early). */
+    fun ensureBoardRegionOptions() {
+        if (_state.value.boardPrefOptions.isEmpty()) launchBoardRefresh()
     }
 
     fun cycleBoardRegionArea() {
@@ -1609,13 +2354,19 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         if (options.size < 2) return
         val idx = options.indexOfFirst { it.code == current.areaCode }
-        val next = options[(idx + 1) % options.size]
-        val cities = areaMasterCache?.areaCities?.get(next.code).orEmpty()
+        selectBoardRegionArea(options[(idx + 1) % options.size])
+    }
+
+    /** Selects a forecast area from the settings list; the city
+     *  resets to that area's first candidate. */
+    fun selectBoardRegionArea(option: RegionOption) {
+        val current = _state.value.boardRegion ?: return
+        val cities = areaMasterCache?.areaCities?.get(option.code).orEmpty()
         val city = cities.firstOrNull() ?: RegionOption("", "")
         applyBoardRegion(
             current.copy(
-                areaCode = next.code,
-                areaName = next.name,
+                areaCode = option.code,
+                areaName = option.name,
                 cityCode = city.code,
                 cityName = city.name,
                 lat = 0.0,
@@ -1629,11 +2380,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val options = _state.value.boardCityOptions
         if (options.size < 2) return
         val idx = options.indexOfFirst { it.code == current.cityCode }
-        val next = options[(idx + 1) % options.size]
+        selectBoardRegionCity(options[(idx + 1) % options.size])
+    }
+
+    /** Selects a municipality from the settings list. */
+    fun selectBoardRegionCity(option: RegionOption) {
+        val current = _state.value.boardRegion ?: return
         applyBoardRegion(
             current.copy(
-                cityCode = next.code,
-                cityName = next.name,
+                cityCode = option.code,
+                cityName = option.name,
                 lat = 0.0,
                 lon = 0.0,
             )
@@ -1685,6 +2441,51 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
+    /** layout33: record a caught exception (UI render, clock
+     *  tick, command, uncaught) into the detection log with a
+     *  short stack trace, so a crash that used to vanish with
+     *  the process is diagnosable on-device from the settings
+     *  log viewer. Fully guarded; never throws. */
+    fun recordCrash(where: String, throwable: Throwable) {
+        try {
+            val trace = throwable.stackTraceToString()
+                .lineSequence().take(12).joinToString(" | ")
+                .take(1_500)
+            appendDetectionLog(
+                "CRASH " + java.time.LocalDateTime.now() +
+                    " where=" + where + " " +
+                    throwable.javaClass.simpleName + ": " +
+                    (throwable.message ?: "") + " " + trace,
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    @Volatile
+    private var crashHandlerInstalled = false
+
+    /** layout33: last-resort uncaught-exception capture. The
+     *  layout32 process died shortly after connecting with no
+     *  on-device trace; record the stack into the detection
+     *  log, then delegate to the previous handler so Android
+     *  still treats it as a crash (no silent swallowing). */
+    private fun installCrashHandler() {
+        if (crashHandlerInstalled) return
+        crashHandlerInstalled = true
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                recordCrash("uncaught:" + thread.name, throwable)
+            } catch (_: Exception) {
+            }
+            if (previous != null) {
+                previous.uncaughtException(thread, throwable)
+            } else {
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }
+        }
+    }
+
     /** The whole detection log, oldest first ("" while
      *  nothing has been recorded yet). */
     fun detectionLogText(): String = try {
@@ -1733,9 +2534,1711 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         )
     }
 
-    fun toggleNightDim() {
-        _state.update { it.copy(nightDimEnabled = !it.nightDimEnabled) }
+    /** Disarms the false-accept watchdog for [callGen]: a
+     *  real exchange is under way (the server is working on
+     *  the user's request, or a second response — a reply,
+     *  not the greeting — has started), so the call must not
+     *  be auto-hung-up even if the mic never crossed the
+     *  voice-level threshold (quiet voice / low mic gain). */
+    private fun disarmFalseAcceptWatchdog(callGen: Long) {
+        if (falseAcceptProbeGen == callGen && falseAcceptProbe != null) {
+            diagLog("Diag: False-accept watchdog disarmed (real exchange)")
+            falseAcceptProbe = null
+            falseAcceptProbeGen = 0L
+        }
     }
+
+    /** Mirrors the SDK silence timer's question detection:
+     *  a reply ending in a question gets double the silence
+     *  allowance (capped), as the old 15s -> 30s did. */
+    private fun isQuestionReply(text: String): Boolean {
+        val end = text.trimEnd { it.isWhitespace() || it in "。.!！…」』）”" }
+        return end.endsWith('?') || end.endsWith('？') || end.endsWith("ですか") ||
+            end.endsWith("ますか") || end.endsWith("しょうか")
+    }
+
+    fun toggleNightDim() {
+        setNightDim(!_state.value.nightDimEnabled, manual = true)
+    }
+
+    /** layout33 night schedule: the last scheduled on/off value
+     *  the auto switch applied (null = not yet evaluated). A
+     *  manual toggle only changes [EchoMuseUiState.nightDimEnabled]
+     *  and leaves this untouched, so the manual state wins until
+     *  the schedule value itself flips at the next start/end
+     *  edge — then automation takes over again. */
+    @Volatile
+    private var nightScheduleApplied: Boolean? = null
+    private var nightScheduleJob: Job? = null
+
+    /** Is [nowMin] (minutes of day) inside the night window?
+     *  The window may wrap past midnight (23:00-07:00). Equal
+     *  start/end means an empty window (never auto-on). */
+    internal fun nightWindowContains(nowMin: Int, startMin: Int, endMin: Int): Boolean =
+        when {
+            startMin == endMin -> false
+            startMin < endMin -> nowMin in startMin until endMin
+            else -> nowMin >= startMin || nowMin < endMin
+        }
+
+    fun setNightDim(enabled: Boolean, manual: Boolean = false) {
+        if (_state.value.nightDimEnabled != enabled) {
+            _state.update { it.copy(nightDimEnabled = enabled) }
+        }
+        diagLog(
+            "Diag: Night dim -> " + if (enabled) "ON" else "OFF" +
+                if (manual) " (manual)" else " (schedule)",
+        )
+    }
+
+    fun setNightScheduleEnabled(enabled: Boolean) {
+        prefs()?.edit()?.putBoolean(KEY_NIGHT_SCHEDULE_ENABLED, enabled)?.apply()
+        _state.update { it.copy(nightScheduleEnabled = enabled) }
+        // Re-evaluate immediately so turning automation on
+        // applies the current window state right away.
+        nightScheduleApplied = null
+        applyNightSchedule()
+        diagLog("Diag: Night schedule -> " + if (enabled) "ON" else "OFF")
+    }
+
+    fun setNightStartMin(minutes: Int) {
+        val clamped = minutes.coerceIn(0, 1439)
+        prefs()?.edit()?.putInt(KEY_NIGHT_START_MIN, clamped)?.apply()
+        _state.update { it.copy(nightStartMin = clamped) }
+        nightScheduleApplied = null
+        applyNightSchedule()
+    }
+
+    fun setNightEndMin(minutes: Int) {
+        val clamped = minutes.coerceIn(0, 1439)
+        prefs()?.edit()?.putInt(KEY_NIGHT_END_MIN, clamped)?.apply()
+        _state.update { it.copy(nightEndMin = clamped) }
+        nightScheduleApplied = null
+        applyNightSchedule()
+    }
+
+    /** Applies the schedule if its value changed since the last
+     *  evaluation (edge-triggered, so manual toggles in between
+     *  are respected). No-op while automation is off. */
+    private fun applyNightSchedule() {
+        val st = _state.value
+        if (!st.nightScheduleEnabled) return
+        val now = java.time.LocalTime.now()
+        val scheduled = nightWindowContains(
+            now.hour * 60 + now.minute, st.nightStartMin, st.nightEndMin,
+        )
+        if (nightScheduleApplied == scheduled) return
+        nightScheduleApplied = scheduled
+        setNightDim(scheduled)
+    }
+
+    private fun ensureNightScheduleLoop() {
+        if (nightScheduleJob?.isActive == true) return
+        nightScheduleJob = scope.launch {
+            while (isActive) {
+                try {
+                    applyNightSchedule()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "night schedule tick failed", e)
+                    recordCrash("night-schedule", e)
+                }
+                delay(20_000L)
+            }
+        }
+    }
+
+    /** layout25: top-right camera toggle. Turning it on is the
+     *  only path that may lead to the camera opening; the UI
+     *  asks for the CAMERA permission first and only calls this
+     *  with true once granted. Turning it off also closes any
+     *  open preview. */
+    fun setCameraEnabled(enabled: Boolean) {
+        prefs()?.edit()?.putBoolean(KEY_CAMERA_ENABLED, enabled)?.apply()
+        _state.update { it.copy(cameraEnabled = enabled) }
+        diagLog("Diag: Camera toggle " + if (enabled) "ON" else "OFF")
+        if (!enabled && _state.value.cameraPreviewActive) {
+            scope.launch { closeCameraPreview("toggle_off") }
+        }
+        if (!enabled && _state.value.securityActive) {
+            stopSecurityMode("camera_off")
+        }
+        if (!enabled && remoteBursting) {
+            // layout29: turning the camera off (on device or
+            // remotely) stops a remote burst at the next shot.
+            remoteCancelRequested = true
+        }
+        showCameraStatus(
+            if (enabled) L10n.t("カメラON：「見て」と言うとプレビューが出るよ", "Camera ON: say \"look\" to open the preview")
+            else "カメラOFF",
+            3_000L,
+        )
+    }
+
+    /** layout28: quality step for the normal snapshot photo
+     *  (settings row / web setup page). */
+    fun setPhotoQuality(quality: PhotoQuality) {
+        if (_state.value.photoQuality == quality) return
+        prefs()?.edit()?.putString(KEY_CAMERA_PHOTO_QUALITY, quality.name)?.apply()
+        _state.update { it.copy(photoQuality = quality) }
+        diagLog("Diag: Photo quality -> " + quality.name)
+    }
+
+    /** layout34/35: speak the reply to a normal snapshot
+     *  photo on the device (Muse-voice MP3 via sound.play,
+     *  speech.say TTS as fallback). Turning it off mid-speech
+     *  stops the current playback at once. */
+    fun setPhotoReplySpeechEnabled(enabled: Boolean) {
+        if (_state.value.photoReplySpeechEnabled == enabled) return
+        prefs()?.edit()?.putBoolean(KEY_PHOTO_REPLY_SPEECH_ENABLED, enabled)?.apply()
+        _state.update { it.copy(photoReplySpeechEnabled = enabled) }
+        if (!enabled) {
+            stopPhotoReplySpeech("setting_off")
+            // layout35: the photo reply is normally an MP3
+            // played via sound.play, so stop that player too.
+            closeSoundPlayer()
+        }
+        diagLog("Diag: Photo reply speech -> " + if (enabled) "ON" else "OFF")
+    }
+
+    /** layout36: UI language switch (Japanese / English),
+     *  persisted. Anniversary items are language-specific, so
+     *  the cached snapshot is dropped and refetched in the new
+     *  language; the board refreshes so headings/precip text
+     *  re-render in it too. */
+    fun setEnglishUi(english: Boolean) {
+        if (_state.value.englishUi == english) return
+        L10n.english = english
+        prefs()?.edit()?.putBoolean(KEY_ENGLISH_UI, english)?.apply()
+        _state.update {
+            it.copy(
+                englishUi = english,
+                anniversaries = AnniversarySnapshot(),
+                // layout37: the default main-chat label
+                // (メイン / Main) follows the UI language;
+                // user-defined labels stay as-is.
+                destLabel = DestinationPolicy.displayLabel(selectedDestination()),
+            )
+        }
+        diagLog("Diag: UI language -> " + if (english) "English" else "Japanese")
+        scope.launch {
+            try {
+                if (_state.value.boardEnabled) refreshAnniversaries()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Anniversary refresh after language switch failed", e)
+            }
+        }
+        launchBoardRefresh()
+    }
+
+    /** layout28: quality step for the future security burst
+     *  photos, independent of [setPhotoQuality]. Stored now so
+     *  the burst feature reads it when it lands. */
+    fun setBurstPhotoQuality(quality: PhotoQuality) {
+        if (_state.value.burstPhotoQuality == quality) return
+        prefs()?.edit()?.putString(KEY_CAMERA_BURST_QUALITY, quality.name)?.apply()
+        _state.update { it.copy(burstPhotoQuality = quality) }
+        diagLog("Diag: Burst photo quality -> " + quality.name)
+    }
+
+    /** layout28/29: remote-capture quality / burst settings
+     *  (read by camera.remote; independent of the normal
+     *  snapshot and the security burst). */
+    fun setRemotePhotoQuality(quality: PhotoQuality) {
+        if (_state.value.remotePhotoQuality == quality) return
+        prefs()?.edit()?.putString(KEY_CAMERA_REMOTE_QUALITY, quality.name)?.apply()
+        _state.update { it.copy(remotePhotoQuality = quality) }
+        diagLog("Diag: Remote photo quality -> " + quality.name)
+    }
+
+    fun setRemoteBurstCount(count: Int) {
+        val clamped = count.coerceIn(BURST_COUNT_MIN, BURST_COUNT_MAX)
+        if (_state.value.remoteBurstCount == clamped) return
+        prefs()?.edit()?.putInt(KEY_REMOTE_BURST_COUNT, clamped)?.apply()
+        _state.update { it.copy(remoteBurstCount = clamped) }
+    }
+
+    fun setRemoteBurstIntervalTenths(tenths: Int) {
+        val clamped = tenths.coerceIn(BURST_INTERVAL_MIN_TENTHS, BURST_INTERVAL_MAX_TENTHS)
+        if (_state.value.remoteBurstIntervalTenths == clamped) return
+        prefs()?.edit()?.putInt(KEY_REMOTE_BURST_INTERVAL_TENTHS, clamped)?.apply()
+        _state.update { it.copy(remoteBurstIntervalTenths = clamped) }
+    }
+
+    fun setBurstCount(count: Int) {
+        val clamped = count.coerceIn(BURST_COUNT_MIN, BURST_COUNT_MAX)
+        if (_state.value.burstCount == clamped) return
+        prefs()?.edit()?.putInt(KEY_BURST_COUNT, clamped)?.apply()
+        _state.update { it.copy(burstCount = clamped) }
+    }
+
+    fun setBurstIntervalTenths(tenths: Int) {
+        val clamped = tenths.coerceIn(BURST_INTERVAL_MIN_TENTHS, BURST_INTERVAL_MAX_TENTHS)
+        if (_state.value.burstIntervalTenths == clamped) return
+        prefs()?.edit()?.putInt(KEY_BURST_INTERVAL_TENTHS, clamped)?.apply()
+        _state.update { it.copy(burstIntervalTenths = clamped) }
+    }
+
+    fun setSecurityStartDelayMin(minutes: Int) {
+        val clamped = minutes.coerceIn(0, SECURITY_START_DELAY_MAX_MIN)
+        if (_state.value.securityStartDelayMin == clamped) return
+        prefs()?.edit()?.putInt(KEY_SECURITY_START_DELAY_MIN, clamped)?.apply()
+        _state.update { it.copy(securityStartDelayMin = clamped) }
+    }
+
+    /** Alarm on/off is a first-class setting: off means the
+     *  burst is captured and sent silently (pet watching). */
+    fun setSecurityAlarmEnabled(enabled: Boolean) {
+        if (_state.value.securityAlarmEnabled == enabled) return
+        prefs()?.edit()?.putBoolean(KEY_SECURITY_ALARM_ENABLED, enabled)?.apply()
+        _state.update { it.copy(securityAlarmEnabled = enabled) }
+        if (!enabled) stopSecurityAlarm()
+        diagLog("Diag: Security alarm -> " + if (enabled) "ON" else "OFF")
+    }
+
+    fun setSecuritySensitivity(sensitivity: Int) {
+        val clamped = sensitivity.coerceIn(SECURITY_SENSITIVITY_MIN, SECURITY_SENSITIVITY_MAX)
+        if (_state.value.securitySensitivity == clamped) return
+        prefs()?.edit()?.putInt(KEY_SECURITY_SENSITIVITY, clamped)?.apply()
+        _state.update { it.copy(securitySensitivity = clamped) }
+        CameraController.setMotionSensitivity(clamped)
+    }
+
+    fun setSecurityCooldownSec(sec: Int) {
+        val clamped = sec.coerceIn(SECURITY_COOLDOWN_MIN_SEC, SECURITY_COOLDOWN_MAX_SEC)
+        if (_state.value.securityCooldownSec == clamped) return
+        prefs()?.edit()?.putInt(KEY_SECURITY_COOLDOWN_SEC, clamped)?.apply()
+        _state.update { it.copy(securityCooldownSec = clamped) }
+    }
+
+    fun setSecurityDailyLimit(limit: Int) {
+        val clamped = limit.coerceIn(SECURITY_DAILY_LIMIT_MIN, SECURITY_DAILY_LIMIT_MAX)
+        if (_state.value.securityDailyLimit == clamped) return
+        prefs()?.edit()?.putInt(KEY_SECURITY_DAILY_LIMIT, clamped)?.apply()
+        _state.update { it.copy(securityDailyLimit = clamped) }
+    }
+
+    private var cameraStatusJob: Job? = null
+
+    /** Shows the camera banner line for [holdMs] (0 = until
+     *  replaced), then clears it if nothing newer replaced it. */
+    private fun showCameraStatus(text: String, holdMs: Long) {
+        _state.update { it.copy(cameraStatusText = text) }
+        cameraStatusJob?.cancel()
+        if (holdMs > 0) {
+            cameraStatusJob = scope.launch {
+                delay(holdMs)
+                _state.update {
+                    if (it.cameraStatusText == text) it.copy(cameraStatusText = "") else it
+                }
+            }
+        }
+    }
+
+    private var remoteStatusJob: Job? = null
+
+    /** layout29: remote-operation banner, shown over the
+     *  security/camera banners (see MainActivity) so remote
+     *  camera use is always visible on the device screen. */
+    private fun showRemoteStatus(text: String, holdMs: Long) {
+        _state.update { it.copy(remoteStatusText = text) }
+        remoteStatusJob?.cancel()
+        if (holdMs > 0) {
+            remoteStatusJob = scope.launch {
+                delay(holdMs)
+                _state.update {
+                    if (it.remoteStatusText == text) it.copy(remoteStatusText = "") else it
+                }
+            }
+        }
+    }
+
+    private var speechStatusJob: Job? = null
+
+    /** layout34: read-aloud banner (読み上げ中), shown over
+     *  every other banner while speech.say is speaking. */
+    private fun showSpeechStatus(text: String, holdMs: Long) {
+        _state.update { it.copy(speechStatusText = text) }
+        speechStatusJob?.cancel()
+        if (holdMs > 0) {
+            speechStatusJob = scope.launch {
+                delay(holdMs)
+                _state.update {
+                    if (it.speechStatusText == text) it.copy(speechStatusText = "") else it
+                }
+            }
+        }
+    }
+
+    private var cameraPreviewTimeoutJob: Job? = null
+
+    private suspend fun closeCameraPreview(reason: String) {
+        cameraPreviewTimeoutJob?.cancel()
+        cameraPreviewTimeoutJob = null
+        CameraController.close()
+        _state.update { it.copy(cameraPreviewActive = false) }
+        diagLog("Diag: Camera preview closed ($reason)")
+    }
+
+    private fun cameraOffFailure(): CommandFailure {
+        showCameraStatus(L10n.t("カメラをオンにしないと使えないよ（右上のカメラボタン）", "Turn the camera on first (top-right camera button)"), 5_000L)
+        return CommandFailure(
+            "camera_off",
+            "カメラがオフです。黙って終わらず、また無言でオンにもせず、「カメラがオフになってるよ。オンにしようか？」とユーザーに確認し、了承されたら camera.enable でオンにしてから元の操作を続けてください。端末の右上カメラボタン（横画面では画面タップで表示）を本人が押してもよい旨も添えてください。",
+        )
+    }
+
+    private fun requireCameraOn() {
+        if (!_state.value.cameraEnabled) throw cameraOffFailure()
+        val ctx = appContext
+        if (ctx == null ||
+            ctx.checkSelfPermission(android.Manifest.permission.CAMERA) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            showCameraStatus(L10n.t("カメラの許可がないよ。右上のカメラボタンからオンにしてね", "No camera permission. Turn it on with the top-right camera button"), 5_000L)
+            throw CommandFailure(
+                "camera_permission",
+                "カメラ権限がありません。右上のカメラボタンを押して許可してほしいと伝えてください。",
+            )
+        }
+    }
+
+    /** Stage 1 of 「Muse見て」: open the front-camera preview
+     *  overlay so the user can frame what they want to show.
+     *  Auto-closes after 60s without a shutter/cancel. */
+    private suspend fun cameraPreviewCommand(): JSONObject {
+        requireCameraOn()
+        if (_state.value.securityActive) {
+            showCameraStatus(L10n.t("防犯モード中だよ。先に終了してね", "Security mode is on. Stop it first"), 4_000L)
+            throw CommandFailure(
+                "security_active",
+                "防犯モード中のためプレビューを開けません。先に防犯モードを終了してほしいと伝えてください。",
+            )
+        }
+        val ctx = appContext ?: throw CommandFailure("camera_error", "カメラを開けませんでした")
+        if (!_state.value.cameraPreviewActive) {
+            // Flip the state first so the UI builds the overlay
+            // and binds its TextureView surface; the controller
+            // waits for that surface before opening the camera.
+            _state.update { it.copy(cameraPreviewActive = true) }
+            try {
+                CameraController.openPreview(ctx)
+            } catch (e: Exception) {
+                _state.update { it.copy(cameraPreviewActive = false) }
+                showCameraStatus(L10n.t("カメラを開けなかったよ", "Could not open the camera"), 4_000L)
+                throw CommandFailure("camera_error", "カメラを開けませんでした: ${e.message}")
+            }
+            diagLog("Diag: Camera preview opened")
+        }
+        showCameraStatus(L10n.t("● カメラ使用中：「撮って」で撮影、「やめて」で閉じるよ", "● Camera in use: say \"take it\" to shoot, \"stop\" to close"), 0L)
+        cameraPreviewTimeoutJob?.cancel()
+        cameraPreviewTimeoutJob = scope.launch {
+            delay(60_000L)
+            if (_state.value.cameraPreviewActive) {
+                closeCameraPreview("timeout")
+                showCameraStatus(L10n.t("プレビューを閉じたよ", "Preview closed"), 3_000L)
+            }
+        }
+        return JSONObject()
+            .put("preview", true)
+            .put("note", "プレビュー表示中。ユーザーがもう一度「撮って」と言ったら camera.snapshot、「やめて」と言ったら camera.cancel を呼んでください。")
+    }
+
+    /** Stage 2: shutter + send the photo to the current
+     *  destination chat as an image message. Works from the
+     *  open preview, or as a one-shot when no preview is up. */
+    private suspend fun cameraSnapshotCommand(
+        session: LinkSession,
+        params: JSONObject,
+    ): JSONObject {
+        requireCameraOn()
+        val ctx = appContext ?: throw CommandFailure("camera_error", "カメラを開けませんでした")
+        val caption = params.optString("message", "").trim().take(500)
+        cameraPreviewTimeoutJob?.cancel()
+        cameraPreviewTimeoutJob = null
+        showCameraStatus(L10n.t("● 撮るよ…", "● Taking photo…"), 0L)
+        val photo = try {
+            CameraController.captureAndClose(ctx, _state.value.photoQuality)
+        } catch (e: Exception) {
+            _state.update { it.copy(cameraPreviewActive = false) }
+            showCameraStatus(L10n.t("撮影に失敗しちゃった", "Photo failed"), 4_000L)
+            throw CommandFailure("camera_error", "撮影に失敗しました: ${e.message}")
+        }
+        _state.update { it.copy(cameraPreviewActive = false) }
+        showCameraStatus(L10n.t("写真を送信中…", "Sending photo…"), 0L)
+        val dest = selectedDestination()
+        val message = caption.ifEmpty {
+            "（Kiosk Museのインカメラで撮った写真です。見て答えてください）"
+        }
+        try {
+            session.sendImage(
+                photo.jpeg,
+                "image/jpeg",
+                dest?.id,
+                message,
+                "kiosk-muse-camera.jpg",
+                false,
+            )
+        } catch (e: Exception) {
+            showCameraStatus(L10n.t("写真の送信に失敗しちゃった", "Photo send failed"), 4_000L)
+            throw CommandFailure("camera_send_error", "写真の送信に失敗しました: ${e.message}")
+        }
+        showCameraStatus(L10n.t("写真を送ったよ", "Photo sent"), 3_000L)
+        diagLog(
+            "Diag: Camera photo sent " + photo.width + "x" + photo.height +
+                " bytes=" + photo.jpeg.size + " reduced=" + photo.wasReduced +
+                " quality=" + _state.value.photoQuality.name +
+                " dest=" + (DestinationPolicy.displayLabel(dest)),
+        )
+        return JSONObject()
+            .put("sent", true)
+            .put("width", photo.width)
+            .put("height", photo.height)
+            .put("bytes", photo.jpeg.size)
+            .put("destination", DestinationPolicy.displayLabel(dest))
+            .put("note", "写真は現在の宛先チャットへ画像メッセージとして送信済みです。チャットに届いた画像を見て答えてください。" +
+                    "その返事は宛先チャットに書くだけでなく、camera.status で photo_reply_speech_enabled がONなら、" +
+                    "自分のMuseの声（default。Ariaなど別ボイスを指定しない）で日本語MP3（標準速さ100）を作って sound.play で端末再生してください" +
+                    "（512KiB・30秒以内、長い返事は短い要約だけ。失敗時のみ speech.say にフォールバック）。" +
+                    "「調べて」と言われたら見た目説明で終わらせず、商品名・型番・文字が分かれば検索し、価格・リンク・出典はチャットへ、声は短い結果だけ。" +
+                    "通話側のMuseには写真も返事も届きません。防犯連写・遠隔撮影の返事は読み上げないでください。")
+    }
+
+    /** 「やめて」: close the preview without a photo. */
+    private suspend fun cameraCancelCommand(): JSONObject {
+        val wasOpen = _state.value.cameraPreviewActive
+        closeCameraPreview("cancel")
+        if (wasOpen) showCameraStatus(L10n.t("プレビューを閉じたよ", "Preview closed"), 2_500L)
+        return JSONObject().put("preview", false).put("was_open", wasOpen)
+    }
+
+    // ---- layout29 remote camera operation ----
+    // camera.remote captures a silent burst on request from
+    // another device / the main chat (「部屋の写真送って」),
+    // whether or not security mode is on; camera.enable /
+    // camera.set_enabled flip the camera toggle remotely
+    // (with an on-screen banner, and only once the CAMERA
+    // permission has been granted on the device);
+    // camera.status reports the real settings/state so Muse
+    // answers from values, not guesses. A remote burst and
+    // a security burst never run at the same time: whichever
+    // claims first wins, the other is rejected (remote) or
+    // deferred to the next motion (security).
+    @Volatile
+    private var remoteBursting: Boolean = false
+    @Volatile
+    private var remoteCancelRequested: Boolean = false
+    private val burstClaimLock = Any()
+
+    /**
+     * camera.enable / camera.set_enabled: flip the camera
+     * toggle from another device. Enabling is only possible
+     * once the CAMERA permission is already granted on the
+     * device (a remote command cannot answer the permission
+     * dialog); without it this fails with camera_permission
+     * and an on-screen note. Every remote flip is shown on
+     * the device screen, and the camera button turns red
+     * while on, exactly like a local tap.
+     */
+    private fun cameraSetEnabledCommand(enabled: Boolean): JSONObject {
+        val wasEnabled = _state.value.cameraEnabled
+        if (enabled) {
+            val ctx = appContext
+            if (ctx == null ||
+                ctx.checkSelfPermission(android.Manifest.permission.CAMERA) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                showRemoteStatus(
+                    L10n.t("📷 遠隔でカメラをオンにしようとしたけど、端末で一度許可が必要だよ", "📷 Remote camera-on needs one-time permission on the device"),
+                    6_000L,
+                )
+                throw CommandFailure(
+                    "camera_permission",
+                    "カメラ権限が未許可のため、遠隔ではオンにできません。" +
+                        "端末の右上カメラボタンを押して一度許可してほしいと伝えてください。" +
+                        "許可済みになれば、次回から遠隔でオンにできます。",
+                )
+            }
+            if (!wasEnabled) setCameraEnabled(true)
+            showRemoteStatus(L10n.t("📷 遠隔でカメラをオンにしました", "📷 Camera turned on remotely"), 8_000L)
+            diagLog("Diag: Camera enabled remotely (was=" + wasEnabled + ")")
+            return JSONObject()
+                .put("camera_enabled", true)
+                .put("was_enabled", wasEnabled)
+                .put(
+                    "note",
+                    "カメラを遠隔でオンにしました（端末画面にも表示済み）。" +
+                        "続けて camera.remote で遠隔撮影、security.start で防犯モード開始ができます。",
+                )
+        }
+        val wasSecurityActive = _state.value.securityActive
+        if (wasEnabled) setCameraEnabled(false)
+        showRemoteStatus(L10n.t("📷 遠隔でカメラをオフにしました", "📷 Camera turned off remotely"), 6_000L)
+        diagLog("Diag: Camera disabled remotely (was=" + wasEnabled + ")")
+        return JSONObject()
+            .put("camera_enabled", false)
+            .put("was_enabled", wasEnabled)
+            .put("security_stopped", wasSecurityActive)
+            .put(
+                "note",
+                "カメラを遠隔でオフにしました（端末画面にも表示済み）。" +
+                    if (wasSecurityActive) "防犯モードも終了しています。" else "",
+            )
+    }
+
+    /**
+     * camera.remote: silent burst capture requested from
+     * another device / the main chat, using the remote
+     * quality / count / interval settings (count and
+     * interval_seconds may override per request). Works
+     * with security mode off (own camera session, closed
+     * afterwards), while it is waiting to arm (own session;
+     * arming waits for the burst), and while it is watching
+     * (borrows the watch session, monitoring continues).
+     * An open preview is closed first. No alarm voice.
+     * Fails with camera_off / camera_permission while the
+     * toggle is off or permission is missing — enable first
+     * with camera.enable (two steps, never auto-enabled).
+     */
+    private suspend fun cameraRemoteCommand(
+        session: LinkSession,
+        params: JSONObject,
+    ): JSONObject {
+        requireCameraOn()
+        val ctx = appContext ?: throw CommandFailure("camera_error", "カメラを開けませんでした")
+        val st = _state.value
+        val count = if (params.has("count")) {
+            params.optInt("count", st.remoteBurstCount)
+                .coerceIn(BURST_COUNT_MIN, BURST_COUNT_MAX)
+        } else {
+            st.remoteBurstCount
+        }
+        val intervalMs = if (params.has("interval_seconds")) {
+            (params.optDouble("interval_seconds", st.remoteBurstIntervalTenths / 10.0)
+                .coerceIn(0.5, 10.0) * 1_000).toLong()
+        } else {
+            st.remoteBurstIntervalTenths * 100L
+        }
+        val caption = params.optString("message", "").trim().take(500)
+        synchronized(burstClaimLock) {
+            if (remoteBursting || securityBursting) {
+                showRemoteStatus(L10n.t("📷 撮影中だよ。少し待ってね", "📷 Capturing… please wait"), 4_000L)
+                throw CommandFailure(
+                    "camera_busy",
+                    "別の撮影（遠隔撮影または防犯モード連写）が実行中です。少し待ってから再試行してください。",
+                )
+            }
+            remoteBursting = true
+            remoteCancelRequested = false
+        }
+        var sent = 0
+        var cancelled = false
+        var partialError: String? = null
+        var borrowed = false
+        var openedOwn = false
+        var previewClosed = false
+        try {
+            if (_state.value.cameraPreviewActive) {
+                closeCameraPreview("remote_capture")
+                previewClosed = true
+            }
+            borrowed = CameraController.securityOpen
+            if (!borrowed) {
+                try {
+                    CameraController.openRemote(ctx)
+                    openedOwn = true
+                } catch (e: Exception) {
+                    // The security watch armed in the meantime:
+                    // borrow its session instead of failing.
+                    if (CameraController.securityOpen) {
+                        borrowed = true
+                    } else {
+                        showRemoteStatus(L10n.t("📷 遠隔撮影：カメラを開けなかったよ", "📷 Remote capture: could not open the camera"), 4_000L)
+                        throw CommandFailure(
+                            "camera_error",
+                            "遠隔撮影のためカメラを開けませんでした: ${e.message}",
+                        )
+                    }
+                }
+            }
+            diagLog(
+                "Diag: Remote burst start count=" + count +
+                    " intervalMs=" + intervalMs +
+                    " quality=" + st.remotePhotoQuality.name +
+                    " borrowed=" + borrowed,
+            )
+            val dest = selectedDestination()
+            for (i in 1..count) {
+                if (remoteCancelRequested || !_state.value.cameraEnabled) {
+                    cancelled = true
+                    break
+                }
+                showRemoteStatus(
+                    L10n.t("📷 遠隔撮影中（", "📷 Remote capture (") + i + "/" + count + L10n.t("枚目）● カメラ使用中", ") ● Camera in use"),
+                    0L,
+                )
+                val photo = try {
+                    if (borrowed) {
+                        CameraController.captureSecurityStill(ctx, st.remotePhotoQuality)
+                    } else {
+                        CameraController.captureRemoteStill(ctx, st.remotePhotoQuality)
+                    }
+                } catch (e: Exception) {
+                    if (sent == 0) {
+                        showRemoteStatus(L10n.t("📷 遠隔撮影に失敗しちゃった", "📷 Remote capture failed"), 4_000L)
+                        throw CommandFailure(
+                            "camera_error",
+                            "遠隔撮影に失敗しました: ${e.message}",
+                        )
+                    }
+                    partialError = "撮影失敗: ${e.message}"
+                    break
+                }
+                try {
+                    session.sendImage(
+                        photo.jpeg,
+                        "image/jpeg",
+                        dest?.id,
+                        if (i == 1) {
+                            "📷 遠隔撮影（" + i + "/" + count + "枚目）" +
+                                if (caption.isEmpty()) {
+                                    "。写真を見て状況を伝えてください。"
+                                } else {
+                                    "：" + caption
+                                }
+                        } else {
+                            "📷 遠隔撮影（" + i + "/" + count + "枚目）"
+                        },
+                        "kiosk-muse-remote.jpg",
+                        false,
+                    )
+                } catch (e: Exception) {
+                    if (sent == 0) {
+                        showRemoteStatus(L10n.t("📷 遠隔写真の送信に失敗しちゃった", "📷 Remote photo send failed"), 4_000L)
+                        throw CommandFailure(
+                            "camera_send_error",
+                            "遠隔写真の送信に失敗しました: ${e.message}",
+                        )
+                    }
+                    partialError = "送信失敗: ${e.message}"
+                    break
+                }
+                sent++
+                if (i < count) delay(intervalMs)
+            }
+            val destLabel = DestinationPolicy.displayLabel(dest)
+            showRemoteStatus(
+                when {
+                    cancelled -> L10n.t("📷 遠隔撮影を止めたよ（", "📷 Remote capture stopped (") + sent + "/" + count + L10n.t("枚送信）", " sent)")
+                    partialError != null ->
+                        L10n.t("📷 遠隔撮影は途中まで（", "📷 Remote capture partial (") + sent + "/" + count + L10n.t("枚送信）", " sent)")
+                    else -> L10n.t("📷 遠隔撮影完了（", "📷 Remote capture done (") + sent + L10n.t("枚送ったよ）", " sent)")
+                },
+                4_000L,
+            )
+            diagLog(
+                "Diag: Remote burst done sent=" + sent + "/" + count +
+                    " cancelled=" + cancelled + " error=" + partialError +
+                    " dest=" + destLabel,
+            )
+            return JSONObject()
+                .put("sent", sent)
+                .put("count", count)
+                .put("quality", st.remotePhotoQuality.name)
+                .put("interval_ms", intervalMs)
+                .put("destination", destLabel)
+                .put("security_borrowed", borrowed)
+                .put("preview_closed", previewClosed)
+                .put("cancelled", cancelled)
+                .put("error", partialError ?: JSONObject.NULL)
+                .put(
+                    "note",
+                    "遠隔撮影の写真は現在の宛先チャットへ画像メッセージとして送信済みです。" +
+                        "チャットに実際に届いた枚数を確認してから状況を伝えてください。",
+                )
+        } finally {
+            if (openedOwn) {
+                try {
+                    CameraController.closeRemote()
+                } catch (_: Exception) {
+                }
+            }
+            synchronized(burstClaimLock) { remoteBursting = false }
+        }
+    }
+
+    /**
+     * camera.status: the real camera / remote / security
+     * settings and state, so Muse can answer 「キオスクの
+     * カメラどうなってる？」 from values instead of guessing.
+     */
+    // ---- layout33 night mode voice / remote control ----
+    private fun nightTimeText(minutes: Int): String =
+        "%02d:%02d".format(minutes / 60, minutes % 60)
+
+    private fun nightStatusJson(): JSONObject {
+        val st = _state.value
+        return JSONObject()
+            .put("night_enabled", st.nightDimEnabled)
+            .put("schedule_enabled", st.nightScheduleEnabled)
+            .put("start_time", nightTimeText(st.nightStartMin))
+            .put("end_time", nightTimeText(st.nightEndMin))
+            .put(
+                "note",
+                "現在の実値です。夜間モードの状態を聞かれたら、この値で答えてください（推測しない）。" +
+                    "手動で切り替えた場合は次回の自動切替時刻までその状態が優先されます。",
+            )
+    }
+
+    private fun nightSetCommand(params: JSONObject): JSONObject {
+        if (!params.has("enabled")) {
+            throw CommandFailure("invalid_params", "enabled（true/false）を指定してください。")
+        }
+        val enabled = params.optBoolean("enabled", false)
+        setNightDim(enabled, manual = true)
+        showRemoteStatus(
+            if (enabled) L10n.t("🌙 遠隔で夜間モードをオンにしました", "🌙 Night mode turned on remotely")
+            else L10n.t("☀ 遠隔で夜間モードをオフにしました", "☀ Night mode turned off remotely"),
+            5_000L,
+        )
+        return nightStatusJson()
+    }
+
+    private fun nightScheduleUpdateCommand(params: JSONObject): JSONObject {
+        fun parseTime(key: String): Int? {
+            if (!params.has(key)) return null
+            val raw = params.optString(key, "").trim()
+            val m = Regex("""^(\d{1,2}):(\d{2})$""").matchEntire(raw)
+                ?: throw CommandFailure(
+                    "invalid_time",
+                    key + " は \"HH:MM\" 形式で指定してください（例: \"23:00\"）。設定は変更していません。",
+                )
+            val h = m.groupValues[1].toInt()
+            val min = m.groupValues[2].toInt()
+            if (h !in 0..23 || min !in 0..59) {
+                throw CommandFailure(
+                    "invalid_time",
+                    key + " の時刻「" + raw + "」は範囲外です。設定は変更していません。",
+                )
+            }
+            return h * 60 + min
+        }
+        // Validate times first so a bad value applies nothing.
+        val start = parseTime("start_time")
+        val end = parseTime("end_time")
+        val changed = mutableListOf<String>()
+        if (params.has("enabled")) {
+            setNightScheduleEnabled(params.optBoolean("enabled", false))
+            changed.add("enabled")
+        }
+        start?.let { setNightStartMin(it); changed.add("start_time") }
+        end?.let { setNightEndMin(it); changed.add("end_time") }
+        if (changed.isEmpty()) {
+            throw CommandFailure(
+                "no_settings",
+                "enabled / start_time / end_time のどれかを指定してください。",
+            )
+        }
+        showRemoteStatus(L10n.t("🌙 遠隔で夜間モードの自動切替を変更しました", "🌙 Night mode schedule changed remotely"), 5_000L)
+        diagLog("Diag: Night schedule updated remotely: " + changed.joinToString(","))
+        return JSONObject()
+            .put("changed", org.json.JSONArray(changed))
+            .put("status", nightStatusJson())
+    }
+
+    // ---- layout33 mic remote control ----
+    private fun micStatusJson(): JSONObject {
+        val st = _state.value
+        val ctx = appContext
+        val permissionGranted = ctx != null &&
+            ctx.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        return JSONObject()
+            .put("mic_enabled", !st.softwareMicMuted && !st.hardwareMicMuted)
+            .put("software_muted", st.softwareMicMuted)
+            .put("hardware_muted", st.hardwareMicMuted)
+            .put("mic_permission_granted", permissionGranted)
+            .put("wake_word_enabled", st.wakeWordEnabled)
+            .put("wake_listening_active", st.wakeListeningActive)
+            .put(
+                "note",
+                "現在の実値です。マイクの状態を聞かれたら、この値で答えてください（推測しない）。" +
+                    if (st.hardwareMicMuted) {
+                        "本体のハードウェアミュートが有効なため、遠隔ではオンにできません。"
+                    } else {
+                        ""
+                    },
+            )
+    }
+
+    private fun micSetCommand(params: JSONObject): JSONObject {
+        if (!params.has("enabled")) {
+            throw CommandFailure("invalid_params", "enabled（true/false）を指定してください。")
+        }
+        val enabled = params.optBoolean("enabled", false)
+        if (enabled && _state.value.hardwareMicMuted) {
+            showRemoteStatus(L10n.t("🎙 本体側でマイクがミュートされてるよ", "🎙 Mic is muted on the device"), 6_000L)
+            throw CommandFailure(
+                "hardware_muted",
+                "本体のハードウェアミュートが有効なため、遠隔ではマイクをオンにできません。" +
+                    "端末本体のマイクボタンで解除してほしいと伝えてください。",
+            )
+        }
+        setSoftwareMicMuted(!enabled)
+        showRemoteStatus(
+            if (enabled) L10n.t("🎙 遠隔でマイクをオンにしました", "🎙 Mic turned on remotely")
+            else L10n.t("🎙 遠隔でマイクをオフにしました", "🎙 Mic turned off remotely"),
+            5_000L,
+        )
+        diagLog("Diag: Mic " + if (enabled) "enabled" else "disabled" + " remotely")
+        return micStatusJson()
+    }
+
+    private fun cameraStatusCommand(): JSONObject {
+        val st = _state.value
+        val ctx = appContext
+        val permissionGranted = ctx != null &&
+            ctx.checkSelfPermission(android.Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        val securityState = when {
+            !st.securityActive -> "off"
+            securityBursting -> "bursting"
+            securityWatching -> "watching"
+            else -> "waiting"
+        }
+        val waitRemainingSec = if (securityState == "waiting") {
+            ((securityWaitEndsAtMs - SystemClock.elapsedRealtime()) / 1_000L)
+                .coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        fun qualityJson(q: PhotoQuality): JSONObject = JSONObject()
+            .put("name", q.name)
+            .put("label", q.label)
+            .put("size_hint", q.sizeHint)
+        return JSONObject()
+            .put("camera_enabled", st.cameraEnabled)
+            .put("camera_permission_granted", permissionGranted)
+            .put("preview_active", st.cameraPreviewActive)
+            .put("remote_capturing", remoteBursting)
+            .put("destination", st.destLabel)
+            .put("photo_reply_speech_enabled", st.photoReplySpeechEnabled)
+            .put(
+                "normal_photo",
+                JSONObject().put("quality", qualityJson(st.photoQuality)),
+            )
+            .put(
+                "remote",
+                JSONObject()
+                    .put("quality", qualityJson(st.remotePhotoQuality))
+                    .put("burst_count", st.remoteBurstCount)
+                    .put("interval_seconds", st.remoteBurstIntervalTenths / 10.0),
+            )
+            .put(
+                "security",
+                JSONObject()
+                    .put("state", securityState)
+                    .put("wait_remaining_seconds", waitRemainingSec)
+                    .put("start_delay_minutes", st.securityStartDelayMin)
+                    .put("alarm_enabled", st.securityAlarmEnabled)
+                    .put("quality", qualityJson(st.burstPhotoQuality))
+                    .put("burst_count", st.burstCount)
+                    .put("interval_seconds", st.burstIntervalTenths / 10.0)
+                    .put("sensitivity", st.securitySensitivity)
+                    .put("cooldown_seconds", st.securityCooldownSec)
+                    .put("daily_limit", st.securityDailyLimit)
+                    .put("sent_today", securitySentToday()),
+            )
+            .put(
+                "note",
+                "現在の実値です。カメラ／遠隔／防犯の状態を聞かれたら、この値で答えてください（推測しない）。",
+            )
+    }
+
+    /**
+     * camera.settings.update (layout29): partial remote
+     * update of the camera / remote / security settings.
+     * Only the fields present in [params] change; numeric
+     * values are clamped to the settings ranges (the reply
+     * carries the clamped result), an unknown quality name
+     * is an error and nothing is applied. Changes persist
+     * through the same setters the settings screen and web
+     * setup use, so both show the new values; while the
+     * security watch is running they apply from the next
+     * detection (alarm off stops the alarm immediately, as
+     * before). The camera toggle itself is NOT part of
+     * this command — use camera.enable / camera.set_enabled.
+     * Returns the full updated status (camera.status shape).
+     */
+    private fun cameraSettingsUpdateCommand(params: JSONObject): JSONObject {
+        fun parseQuality(key: String): PhotoQuality? {
+            if (!params.has(key)) return null
+            val raw = params.optString(key, "").trim()
+            return when (raw.uppercase()) {
+                "MAX", "最高" -> PhotoQuality.MAX
+                "HIGH", "高" -> PhotoQuality.HIGH
+                "MEDIUM", "中" -> PhotoQuality.MEDIUM
+                "LOW", "低" -> PhotoQuality.LOW
+                else -> throw CommandFailure(
+                    "invalid_quality",
+                    key + " の画質「" + raw + "」は分かりません。最高/高/中/低（MAX/HIGH/MEDIUM/LOW）のどれかで指定してください。設定は変更していません。",
+                )
+            }
+        }
+        // Validate qualities first so a bad value applies nothing.
+        val normalQuality = parseQuality("normal_quality")
+        val remoteQuality = parseQuality("remote_quality")
+        val securityQuality = parseQuality("security_quality")
+        val changed = mutableListOf<String>()
+        normalQuality?.let { setPhotoQuality(it); changed.add("normal_quality") }
+        remoteQuality?.let { setRemotePhotoQuality(it); changed.add("remote_quality") }
+        securityQuality?.let { setBurstPhotoQuality(it); changed.add("security_quality") }
+        if (params.has("remote_burst_count")) {
+            setRemoteBurstCount(params.optInt("remote_burst_count"))
+            changed.add("remote_burst_count")
+        }
+        if (params.has("remote_interval_seconds")) {
+            val tenths = Math.round(params.optDouble("remote_interval_seconds") * 10)
+                .toInt().coerceIn(BURST_INTERVAL_MIN_TENTHS, BURST_INTERVAL_MAX_TENTHS)
+            setRemoteBurstIntervalTenths(tenths)
+            changed.add("remote_interval_seconds")
+        }
+        if (params.has("security_burst_count")) {
+            setBurstCount(params.optInt("security_burst_count"))
+            changed.add("security_burst_count")
+        }
+        if (params.has("security_interval_seconds")) {
+            val tenths = Math.round(params.optDouble("security_interval_seconds") * 10)
+                .toInt().coerceIn(BURST_INTERVAL_MIN_TENTHS, BURST_INTERVAL_MAX_TENTHS)
+            setBurstIntervalTenths(tenths)
+            changed.add("security_interval_seconds")
+        }
+        if (params.has("security_start_delay_minutes")) {
+            setSecurityStartDelayMin(params.optInt("security_start_delay_minutes"))
+            changed.add("security_start_delay_minutes")
+        }
+        if (params.has("security_alarm_enabled")) {
+            setSecurityAlarmEnabled(params.optBoolean("security_alarm_enabled"))
+            changed.add("security_alarm_enabled")
+        }
+        if (params.has("security_sensitivity")) {
+            setSecuritySensitivity(params.optInt("security_sensitivity"))
+            changed.add("security_sensitivity")
+        }
+        if (params.has("security_cooldown_seconds")) {
+            setSecurityCooldownSec(params.optInt("security_cooldown_seconds"))
+            changed.add("security_cooldown_seconds")
+        }
+        if (params.has("security_daily_limit")) {
+            setSecurityDailyLimit(params.optInt("security_daily_limit"))
+            changed.add("security_daily_limit")
+        }
+        if (changed.isEmpty()) {
+            throw CommandFailure(
+                "no_settings",
+                "変更する設定が指定されていません。normal_quality / remote_quality / security_quality / " +
+                    "remote_burst_count / remote_interval_seconds / security_burst_count / " +
+                    "security_interval_seconds / security_start_delay_minutes / security_alarm_enabled / " +
+                    "security_sensitivity / security_cooldown_seconds / security_daily_limit のどれかを指定してください。",
+            )
+        }
+        showRemoteStatus(L10n.t("⚙ 遠隔で設定を変更しました", "⚙ Settings changed remotely"), 5_000L)
+        diagLog("Diag: Settings updated remotely: " + changed.joinToString(","))
+        return JSONObject()
+            .put("changed", org.json.JSONArray(changed))
+            .put("status", cameraStatusCommand())
+            .put(
+                "note",
+                "設定を変更して保存しました。status の実値（範囲外はクランプ済み）で確認してからユーザーに伝えてください。" +
+                    "防犯監視中の変更は次回検知から反映されます（警報OFFは即停止）。",
+            )
+    }
+
+    // ---- layout28 security mode ----
+    // Armed from the top-right shield button or the
+    // security.start device command ("防犯モードにして").
+    // After the configured start delay the front camera
+    // watches for motion (frame difference in
+    // CameraController); a detection captures the configured
+    // burst (count / interval / quality) and sends each frame
+    // to the current destination chat, optionally repeating a
+    // spoken alarm while it does so. Cooldown and a per-day
+    // send cap bound false detections. The watch runs in the
+    // background scope, independent of any voice call.
+    private var securityJob: Job? = null
+    @Volatile
+    private var securityWatching: Boolean = false
+    @Volatile
+    private var securityBursting: Boolean = false
+    @Volatile
+    private var securityCooldownUntilMs: Long = 0L
+    /** layout29: elapsedRealtime when the start-delay wait
+     *  ends (camera.status reports the remainder). */
+    @Volatile
+    private var securityWaitEndsAtMs: Long = 0L
+    private var securityAlarmJob: Job? = null
+    /** Shared Japanese TTS engine: security alarm (layout28)
+     *  and photo-reply read-aloud (layout34, speech.say). */
+    private var deviceTts: android.speech.tts.TextToSpeech? = null
+    /** null = still initializing, true = Japanese voice
+     *  ready, false = unavailable on this device. */
+    @Volatile
+    private var deviceTtsReady: Boolean? = null
+
+    /** Shield-button tap: start when idle, stop when active. */
+    fun toggleSecurityMode() {
+        if (_state.value.securityActive) {
+            stopSecurityMode("button")
+            showCameraStatus(L10n.t("防犯モードを終了したよ", "Security mode stopped"), 3_000L)
+        } else {
+            startSecurityMode()
+        }
+    }
+
+    /**
+     * Starts security mode. Returns false (with an on-screen
+     * note) when the camera toggle is off or the CAMERA
+     * permission is missing: the watch never opens the camera
+     * behind the toggle's back.
+     */
+    fun startSecurityMode(delayOverrideMin: Int? = null): Boolean {
+        if (_state.value.securityActive) return true
+        val ctx = appContext
+        if (!_state.value.cameraEnabled) {
+            showCameraStatus(
+                L10n.t("カメラをオンにしないと防犯モードは使えないよ（右上のカメラボタン）", "Turn the camera on to use security mode (top-right camera button)"),
+                5_000L,
+            )
+            return false
+        }
+        if (ctx == null ||
+            ctx.checkSelfPermission(android.Manifest.permission.CAMERA) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            showCameraStatus(L10n.t("カメラの許可がないよ。右上のカメラボタンからオンにしてね", "No camera permission. Turn it on with the top-right camera button"), 5_000L)
+            return false
+        }
+        // layout29: a remote security.start may override the
+        // configured start delay for this arming only; the
+        // saved setting is left untouched.
+        val delayMin = delayOverrideMin?.coerceIn(0, SECURITY_START_DELAY_MAX_MIN)
+            ?: _state.value.securityStartDelayMin
+        securityWaitEndsAtMs = SystemClock.elapsedRealtime() + delayMin * 60_000L
+        _state.update {
+            it.copy(
+                securityActive = true,
+                securityStatusText = if (delayMin > 0) {
+                    L10n.t("🛡 防犯モード開始まで あと${delayMin}:00", "🛡 Security mode starts in ${delayMin}:00")
+                } else {
+                    L10n.t("🛡 防犯モードを開始しています…", "🛡 Starting security mode…")
+                },
+            )
+        }
+        diagLog("Diag: Security mode start (delayMin=" + delayMin + ")")
+        securityJob?.cancel()
+        securityJob = scope.launch {
+            try {
+                // Close any open preview first: the watch owns
+                // the camera while it runs.
+                if (_state.value.cameraPreviewActive) {
+                    closeCameraPreview("security_start")
+                }
+                var remainSec = delayMin * 60
+                while (remainSec > 0) {
+                    _state.update {
+                        it.copy(
+                            securityStatusText = L10n.t("🛡 防犯モード開始まで あと", "🛡 Security mode starts in ") +
+                                (remainSec / 60) + ":" +
+                                (remainSec % 60).toString().padStart(2, '0'),
+                        )
+                    }
+                    delay(1_000L)
+                    remainSec--
+                }
+                // layout29: a remote burst may be using the
+                // camera; arm only after it finishes (the
+                // controller also waits as a safety net).
+                while (remoteBursting && isActive) {
+                    _state.update {
+                        it.copy(
+                            securityStatusText =
+                                L10n.t("🛡 防犯モード開始待ち（遠隔撮影中）", "🛡 Security mode waiting (remote capture in progress)"),
+                        )
+                    }
+                    delay(500L)
+                }
+                CameraController.openSecurity(
+                    ctx,
+                    _state.value.securitySensitivity,
+                ) { onSecurityMotion() }
+                securityWatching = true
+                _state.update {
+                    it.copy(securityStatusText = L10n.t("🛡 防犯モード監視中（動きを検知したら連写して送るよ）", "🛡 Security mode watching (burst photos on motion)"))
+                }
+                diagLog("Diag: Security watch armed")
+                // Park until stopSecurityMode cancels the job.
+                while (isActive) delay(60_000L)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                diagLog("Diag: Security watch failed: " + e.message)
+                _state.update {
+                    it.copy(securityActive = false, securityStatusText = "")
+                }
+                showCameraStatus(L10n.t("防犯モードを開始できなかったよ", "Could not start security mode"), 4_000L)
+            }
+        }
+        return true
+    }
+
+    /** Stops security mode from any state (waiting / watching
+     *  / bursting). Safe to call when already stopped. */
+    fun stopSecurityMode(reason: String) {
+        if (!_state.value.securityActive && securityJob == null) return
+        securityJob?.cancel()
+        securityJob = null
+        securityWatching = false
+        securityBursting = false
+        securityWaitEndsAtMs = 0L
+        stopSecurityAlarm()
+        _state.update { it.copy(securityActive = false, securityStatusText = "") }
+        scope.launch { CameraController.closeSecurity() }
+        diagLog("Diag: Security mode stop (" + reason + ")")
+    }
+
+    /** Motion callback (camera thread): applies the burst /
+     *  cooldown / daily-limit policy on the runtime scope. */
+    private fun onSecurityMotion() {
+        // layout29: while a remote burst is capturing, motion
+        // is left for the next detection after it finishes
+        // (the remote photos already cover the scene).
+        if (!securityWatching || securityBursting || remoteBursting) return
+        val now = SystemClock.elapsedRealtime()
+        if (now < securityCooldownUntilMs) return
+        if (securitySentToday() >= _state.value.securityDailyLimit) {
+            _state.update {
+                it.copy(
+                    securityStatusText =
+                        L10n.t("🛡 防犯モード監視中（今日の送信上限に達したよ）", "🛡 Security mode watching (daily send limit reached)"),
+                )
+            }
+            // Re-check at most once a minute while capped.
+            securityCooldownUntilMs = now + 60_000L
+            return
+        }
+        synchronized(burstClaimLock) {
+            if (remoteBursting || securityBursting) return
+            securityBursting = true
+        }
+        scope.launch {
+            try {
+                runSecurityBurst()
+            } finally {
+                securityBursting = false
+                securityCooldownUntilMs = SystemClock.elapsedRealtime() +
+                    _state.value.securityCooldownSec * 1_000L
+                if (_state.value.securityActive) {
+                    _state.update {
+                        it.copy(
+                            securityStatusText =
+                                L10n.t("🛡 防犯モード監視中（動きを検知したら連写して送るよ）", "🛡 Security mode watching (burst photos on motion)"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun runSecurityBurst() {
+        val ctx = appContext ?: return
+        val st = _state.value
+        val count = st.burstCount
+        val intervalMs = st.burstIntervalTenths * 100L
+        diagLog(
+            "Diag: Security motion -> burst count=" + count +
+                " intervalMs=" + intervalMs + " quality=" + st.burstPhotoQuality.name +
+                " alarm=" + st.securityAlarmEnabled,
+        )
+        if (st.securityAlarmEnabled) startSecurityAlarm()
+        try {
+            for (i in 1..count) {
+                if (!_state.value.securityActive) break
+                if (securitySentToday() >= _state.value.securityDailyLimit) {
+                    diagLog("Diag: Security daily limit reached mid-burst")
+                    break
+                }
+                _state.update {
+                    it.copy(
+                        securityStatusText =
+                            L10n.t("🛡 動きを検知：写真を送信中（", "🛡 Motion detected: sending photo (") + i + "/" + count + L10n.t("枚目）", ")"),
+                    )
+                }
+                val photo = try {
+                    CameraController.captureSecurityStill(ctx, st.burstPhotoQuality)
+                } catch (e: Exception) {
+                    diagLog("Diag: Security capture failed: " + e.message)
+                    break
+                }
+                val session = activeControlLink.get()?.session
+                if (session == null || !session.isReadyAndOpen) {
+                    diagLog("Diag: Security send skipped (no active link session)")
+                    showCameraStatus(L10n.t("防犯写真を送れなかったよ（接続なし）", "Could not send security photo (no connection)"), 4_000L)
+                    break
+                }
+                try {
+                    session.sendImage(
+                        photo.jpeg,
+                        "image/jpeg",
+                        selectedDestination()?.id,
+                        if (i == 1) {
+                            "🛡 防犯モード：動きを検知しました（" + i + "/" + count +
+                                "枚目）。写真を見て状況を伝えてください。"
+                        } else {
+                            "🛡 防犯モード連写（" + i + "/" + count + "枚目）"
+                        },
+                        "kiosk-muse-security.jpg",
+                        false,
+                    )
+                    recordSecuritySent()
+                } catch (e: Exception) {
+                    diagLog("Diag: Security send failed: " + e.message)
+                }
+                if (i < count) delay(intervalMs)
+            }
+        } finally {
+            stopSecurityAlarm()
+        }
+    }
+
+    /** Photos sent today (persisted; resets on date change). */
+    private fun securitySentToday(): Int {
+        val p = prefs() ?: return 0
+        val today = LocalDate.now().toString()
+        return if (p.getString(KEY_SECURITY_SENT_DATE, "") == today) {
+            p.getInt(KEY_SECURITY_SENT_COUNT, 0)
+        } else {
+            0
+        }
+    }
+
+    private fun recordSecuritySent() {
+        val p = prefs() ?: return
+        val today = LocalDate.now().toString()
+        val next = securitySentToday() + 1
+        p.edit()
+            .putString(KEY_SECURITY_SENT_DATE, today)
+            .putInt(KEY_SECURITY_SENT_COUNT, next)
+            .apply()
+    }
+
+    /**
+     * Spoken alarm repeated while a burst is captured/sent
+     * ("写真を撮影しています"), as a deterrent. Only when the
+     * alarm setting is on; off means a silent burst (pet
+     * watching). Falls back to a beep when no Japanese TTS
+     * voice is available on the device.
+     */
+    /** Creates the shared TTS engine on first use (alarm or
+     *  read-aloud) and configures the Japanese voice plus
+     *  assistant/speech audio attributes, so playback rides
+     *  the same output family as the call voice instead of
+     *  the alarm stream. Readiness lands in [deviceTtsReady]. */
+    private fun ensureDeviceTts() {
+        val ctx = appContext ?: return
+        if (deviceTts != null) return
+        deviceTtsReady = null
+        deviceTts = android.speech.tts.TextToSpeech(ctx) { status ->
+            if (status == android.speech.tts.TextToSpeech.SUCCESS) {
+                val tts = deviceTts
+                val result = tts?.setLanguage(java.util.Locale.JAPANESE)
+                try {
+                    tts?.setAudioAttributes(
+                        android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                } catch (_: Exception) {
+                }
+                deviceTtsReady = result !=
+                    android.speech.tts.TextToSpeech.LANG_MISSING_DATA &&
+                    result != android.speech.tts.TextToSpeech.LANG_NOT_SUPPORTED
+            } else {
+                deviceTtsReady = false
+            }
+            diagLog("Diag: Device TTS ready=" + deviceTtsReady)
+        }
+        // Utterance callbacks drive the read-aloud banner /
+        // audio-focus release (layout34). Alarm utterances use
+        // a different ID prefix and are ignored here.
+        try {
+            deviceTts?.setOnUtteranceProgressListener(
+                object : android.speech.tts.UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) {
+                        onSpeechUtteranceFinished(utteranceId)
+                    }
+                    @Deprecated("deprecated in API 21")
+                    override fun onError(utteranceId: String?) {
+                        onSpeechUtteranceFinished(utteranceId)
+                    }
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        onSpeechUtteranceFinished(utteranceId)
+                    }
+                },
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startSecurityAlarm() {
+        stopSecurityAlarm()
+        if (appContext == null) return
+        ensureDeviceTts()
+        securityAlarmJob = scope.launch {
+            while (isActive) {
+                val tts = deviceTts
+                if (tts != null && deviceTtsReady == true && !speechActive) {
+                    tts.speak(
+                        "写真を撮影しています",
+                        android.speech.tts.TextToSpeech.QUEUE_FLUSH,
+                        null,
+                        "security-alarm",
+                    )
+                } else {
+                    try {
+                        android.media.ToneGenerator(
+                            android.media.AudioManager.STREAM_ALARM,
+                            100,
+                        ).startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 500)
+                    } catch (_: Exception) {
+                    }
+                }
+                delay(3_000L)
+            }
+        }
+    }
+
+    private fun stopSecurityAlarm() {
+        securityAlarmJob?.cancel()
+        securityAlarmJob = null
+        // layout34: the TTS engine is shared with the photo-
+        // reply read-aloud; stopping the alarm must not cut
+        // a read-aloud in progress.
+        if (!speechActive) {
+            try {
+                deviceTts?.stop()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    // ---- layout34 photo-reply read-aloud (speech.say) ----
+    // The reply to a normal camera.snapshot photo is written
+    // by the destination chat's Muse, which the voice call
+    // on this device never sees. speech.say lets that Muse
+    // send the same reply text back to the device to be read
+    // aloud with the on-device Japanese TTS, so the user
+    // hears the answer in the call. Scope is deliberately
+    // narrow (owner request): normal snapshot replies only —
+    // security-burst and remote-capture replies are never
+    // read aloud (the guide says so; nothing here triggers
+    // automatically).
+    @Volatile
+    private var speechActive: Boolean = false
+    @Volatile
+    private var speechUtterancesLeft: Int = 0
+    private var speechAudioFocusRequest: android.media.AudioFocusRequest? = null
+
+    /** Max characters read aloud; longer replies are cut
+     *  with a spoken note to check the chat for the rest. */
+    internal val SPEECH_MAX_CHARS = 1200
+    /** Per-utterance chunk size (sentence-boundary split). */
+    internal val SPEECH_CHUNK_CHARS = 180
+
+    /** Strips markdown / links / emoji so the TTS reads
+     *  plain spoken Japanese. Pure; unit-tested. */
+    internal fun sanitizeSpeechText(raw: String): String {
+        var t = raw
+        // Fenced code blocks: drop the fences, keep content
+        // only if short (long code read aloud is noise).
+        t = t.replace(Regex("(?s)```[^\\n]*\\n(.*?)```")) { m ->
+            val body = m.groupValues[1].trim()
+            if (body.length <= 80) body else "コードはチャットで確認してね。"
+        }
+        // Images / links: keep the visible text only.
+        t = t.replace(Regex("""!\[([^\]]*)\]\([^)]*\)"""), "$1")
+        t = t.replace(Regex("""\[([^\]]+)\]\([^)]*\)"""), "$1")
+        // Bare URLs are unreadable; drop them.
+        t = t.replace(Regex("""https?://\S+"""), "")
+        // HTML tags.
+        t = t.replace(Regex("""<[^>]+>"""), "")
+        // Line-leading markdown: headings, quotes, bullets,
+        // numbered lists, table rows, rules.
+        t = t.lines().joinToString("\n") { line ->
+            var l = line.trim()
+            l = l.replace(Regex("""^#{1,6}\s*"""), "")
+            l = l.replace(Regex("""^>\s*"""), "")
+            l = l.replace(Regex("""^[-*+]\s+"""), "")
+            l = l.replace(Regex("""^\d+[.)]\s+"""), "")
+            if (l.matches(Regex("""^[|:\-\s]+$"""))) "" else l.replace("|", "、")
+        }
+        // Emphasis / code / strikethrough markers.
+        t = t.replace("**", "").replace("__", "").replace("~~", "")
+            .replace("`", "").replace("*", "")
+        // Emoji / pictographs / variation selectors: TTS
+        // would read their names aloud.
+        t = t.replace(Regex("""[\u2600-\u27BF\uFE0F]"""), "")
+            .replace(Regex("""\p{So}"""), "")
+        // Newlines become sentence breaks; collapse spaces.
+        t = t.replace(Regex("""[ \t]+"""), " ")
+            .replace(Regex("""\n+"""), "。")
+            .replace(Regex("""。{2,}"""), "。")
+            .replace(Regex("""^[。、\s]+"""), "")
+            .trim()
+        return t
+    }
+
+    /** Splits sanitized text into utterance chunks at
+     *  sentence boundaries (hard split as a fallback).
+     *  Pure; unit-tested. */
+    internal fun chunkSpeechText(text: String): List<String> {
+        if (text.isEmpty()) return emptyList()
+        val chunks = mutableListOf<String>()
+        var rest = text
+        while (rest.length > SPEECH_CHUNK_CHARS) {
+            val window = rest.substring(0, SPEECH_CHUNK_CHARS)
+            val cut = maxOf(
+                window.lastIndexOf('。'),
+                window.lastIndexOf('！'),
+                window.lastIndexOf('？'),
+                window.lastIndexOf('、'),
+            )
+            val end = if (cut >= SPEECH_CHUNK_CHARS / 3) cut + 1 else SPEECH_CHUNK_CHARS
+            chunks.add(rest.substring(0, end).trim())
+            rest = rest.substring(end).trim()
+        }
+        if (rest.isNotEmpty()) chunks.add(rest)
+        return chunks.filter { it.isNotEmpty() }
+    }
+
+    private fun requestSpeechAudioFocus() {
+        val ctx = appContext ?: return
+        try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE)
+                as? android.media.AudioManager ?: return
+            val attrs = android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            // Transient may-duck: the call voice ducks under
+            // the read-aloud instead of competing with it,
+            // and focus returns when the speech ends.
+            val request = android.media.AudioFocusRequest.Builder(
+                android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+            ).setAudioAttributes(attrs).build()
+            speechAudioFocusRequest = request
+            am.requestAudioFocus(request)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun abandonSpeechAudioFocus() {
+        val ctx = appContext ?: return
+        val request = speechAudioFocusRequest ?: return
+        speechAudioFocusRequest = null
+        try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE)
+                as? android.media.AudioManager ?: return
+            am.abandonAudioFocusRequest(request)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun onSpeechUtteranceFinished(utteranceId: String?) {
+        if (utteranceId == null || !utteranceId.startsWith("photo-reply-")) return
+        speechUtterancesLeft = (speechUtterancesLeft - 1).coerceAtLeast(0)
+        if (speechUtterancesLeft == 0 && speechActive) {
+            speechActive = false
+            abandonSpeechAudioFocus()
+            showSpeechStatus(L10n.t("🔊 読み上げ終わったよ", "🔊 Finished reading aloud"), 3_000L)
+            diagLog("Diag: Photo reply speech done")
+        }
+    }
+
+    /** Stops a read-aloud in progress (setting turned off,
+     *  or a newer speech.say replacing it). */
+    private fun stopPhotoReplySpeech(reason: String) {
+        if (!speechActive) return
+        speechActive = false
+        speechUtterancesLeft = 0
+        try {
+            deviceTts?.stop()
+        } catch (_: Exception) {
+        }
+        abandonSpeechAudioFocus()
+        showSpeechStatus("", 0L)
+        diagLog("Diag: Photo reply speech stopped (" + reason + ")")
+    }
+
+    /**
+     * speech.say device command: read [text] aloud on the
+     * device. Returns after queueing (not after speaking),
+     * so the destination chat is not blocked for the whole
+     * read-aloud; the banner shows progress on the device.
+     */
+    private suspend fun speechSayCommand(params: JSONObject): JSONObject {
+        val raw = params.optString("text", "")
+        if (raw.isBlank()) {
+            throw CommandFailure("invalid_params", "text（読み上げる文章）を指定してください。")
+        }
+        if (!_state.value.photoReplySpeechEnabled) {
+            return JSONObject()
+                .put("spoken", false)
+                .put("enabled", false)
+                .put(
+                    "note",
+                    "写真の返事の読み上げは端末の設定でオフになっています。読み上げていません。" +
+                        "宛先チャットの返事だけで大丈夫です。聞かれたら設定でオンにできる旨を伝えてください。",
+                )
+        }
+        val sanitized = sanitizeSpeechText(raw)
+        if (sanitized.isEmpty()) {
+            throw CommandFailure(
+                "invalid_text",
+                "読み上げられる文章がありませんでした（リンクや記号だけの可能性があります）。",
+            )
+        }
+        val truncated = sanitized.length > SPEECH_MAX_CHARS
+        val spokenText = if (truncated) {
+            sanitized.substring(0, SPEECH_MAX_CHARS) +
+                "。以下はチャットで確認してね。"
+        } else {
+            sanitized
+        }
+        val chunks = chunkSpeechText(spokenText)
+        ensureDeviceTts()
+        // First use may still be initializing; wait briefly
+        // so the reply is not lost to engine startup.
+        var waitedMs = 0L
+        while (deviceTtsReady == null && waitedMs < 5_000L) {
+            delay(100L)
+            waitedMs += 100L
+        }
+        val tts = deviceTts
+        if (tts == null || deviceTtsReady != true) {
+            showSpeechStatus(L10n.t("🔊 読み上げできなかったよ（音声エンジンなし）", "🔊 Could not read aloud (no speech engine)"), 4_000L)
+            return JSONObject()
+                .put("spoken", false)
+                .put("enabled", true)
+                .put(
+                    "note",
+                    "端末に日本語の読み上げエンジンがないため読み上げられませんでした。" +
+                        "宛先チャットの返事だけで大丈夫です。",
+                )
+        }
+        // A newer reply replaces any read-aloud in progress.
+        stopPhotoReplySpeech("replaced")
+        speechActive = true
+        speechUtterancesLeft = chunks.size
+        requestSpeechAudioFocus()
+        showSpeechStatus(L10n.t("🔊 写真の返事を読み上げ中…", "🔊 Reading the photo reply aloud…"), 0L)
+        val volume = android.os.Bundle().apply {
+            putFloat(android.speech.tts.TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+        }
+        chunks.forEachIndexed { i, chunk ->
+            val mode = if (i == 0) {
+                android.speech.tts.TextToSpeech.QUEUE_FLUSH
+            } else {
+                android.speech.tts.TextToSpeech.QUEUE_ADD
+            }
+            val result = try {
+                tts.speak(chunk, mode, volume, "photo-reply-" + i)
+            } catch (_: Exception) {
+                android.speech.tts.TextToSpeech.ERROR
+            }
+            if (result == android.speech.tts.TextToSpeech.ERROR) {
+                onSpeechUtteranceFinished("photo-reply-" + i)
+            }
+        }
+        diagLog(
+            "Diag: Photo reply speech queued chars=" + spokenText.length +
+                " chunks=" + chunks.size + " truncated=" + truncated,
+        )
+        return JSONObject()
+            .put("spoken", true)
+            .put("enabled", true)
+            .put("chars", spokenText.length)
+            .put("chunks", chunks.size)
+            .put("truncated", truncated)
+            .put(
+                "note",
+                "端末で読み上げを開始しました（画面バナー表示中）。" +
+                    if (truncated) {
+                        "長いため" + SPEECH_MAX_CHARS +
+                            "文字で切って読み上げています。全文は宛先チャットに残してください。"
+                    } else {
+                        ""
+                    },
+            )
+    }
+
+    /** security.start device command ("防犯モードにして").
+     *  layout29: optional wait_minutes overrides the
+     *  configured start delay for this arming only. When the
+     *  camera toggle is off this fails with camera_off; the
+     *  remote two-step is camera.enable, then security.start. */
+    private fun securityStartCommand(params: JSONObject): JSONObject {
+        requireCameraOn()
+        if (_state.value.securityActive) {
+            return JSONObject()
+                .put("security_active", true)
+                .put("already_active", true)
+                .put("status", cameraStatusCommand())
+                .put("note", "防犯モードは既に有効です。状態は status の実値で伝えてください。")
+        }
+        val delayOverride = if (params.has("wait_minutes")) {
+            params.optInt("wait_minutes", _state.value.securityStartDelayMin)
+                .coerceIn(0, SECURITY_START_DELAY_MAX_MIN)
+        } else {
+            null
+        }
+        val delayMin = delayOverride ?: _state.value.securityStartDelayMin
+        val started = startSecurityMode(delayOverride)
+        if (!started) {
+            throw CommandFailure(
+                "camera_off",
+                "防犯モードを開始できませんでした。カメラがオフの可能性があります。" +
+                    "右上のカメラボタンをオンにしないと使えないよ、とユーザーに伝えてください。",
+            )
+        }
+        return JSONObject()
+            .put("security_active", true)
+            .put("start_delay_min", delayMin)
+            .put(
+                "note",
+                if (delayMin > 0) {
+                    "防犯モードを受け付けました。約" + delayMin +
+                        "分後に監視を開始します。通話は切って大丈夫です、見守りは裏で続きます。"
+                } else {
+                    "防犯モードを開始しました。通話は切って大丈夫です、見守りは裏で続きます。"
+                },
+            )
+    }
+
+    /** security.stop device command ("ただいま" etc.). */
+    private fun securityStopCommand(): JSONObject {
+        val wasActive = _state.value.securityActive
+        stopSecurityMode("command")
+        return JSONObject()
+            .put("security_active", false)
+            .put("was_active", wasActive)
+            .put("note", "防犯モードを終了しました。")
+    }
+
 
     fun startBlePairing(timeoutSec: Int = 600) {
         val ctx = appContext ?: return
@@ -1764,7 +4267,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     bleName = ident.bleName,
                     pairingWindowOpen = true,
                     pairingRemainingSec = timeoutSec,
-                    pairingStatusText = "BLEアドバタイズ開始中...",
+                    pairingStatusText = L10n.t("BLEアドバタイズ開始中...", "Starting BLE advertising..."),
                 )
             }
             pairingCountdownJob?.cancel()
@@ -1951,7 +4454,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 pairedOwnerKey = "",
                 pairedUsername = "",
                 linkConnected = false,
-                linkStatusText = "未ペアリング",
+                linkStatusText = L10n.t("未ペアリング", "Not paired"),
                 museName = "Muse",
                 avatarAssets = AvatarAssets(),
                 pinnedNotice = "",
@@ -1975,10 +4478,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         hasSdkToken = true,
                         isPaired = true,
                         linkConnected = true,
-                        linkStatusText = "Muse 接続済み",
+                        linkStatusText = L10n.t("Muse 接続済み", "Muse connected"),
                         wakeWordEnabled = true,
                         callPhase = CallPhase.IDLE,
                         hangupSeconds = 0,
+                        hangupWindowSec = 0,
+                        hangupDeadlineElapsedMs = 0L,
                         setupOverrideStep = null,
                         errorSeverity = ErrorSeverity.NONE,
                     )
@@ -2003,6 +4508,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     it.copy(
                         callPhase = CallPhase.IDLE,
                         hangupSeconds = 0,
+                        hangupWindowSec = 0,
+                        hangupDeadlineElapsedMs = 0L,
                         transcriptText = "",
                         setupOverrideStep = null,
                         errorSeverity = ErrorSeverity.NONE,
@@ -2034,7 +4541,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             _state.update {
                 it.copy(
                     errorSeverity = ErrorSeverity.NETWORK_WARNING,
-                    errorMessage = "マイク権限が許可されていません",
+                    errorMessage = L10n.t("マイク権限が許可されていません", "Microphone permission not granted"),
                 )
             }
             return
@@ -2080,6 +4587,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 s.copy(
                     callPhase = CallPhase.CONNECTING,
                     hangupSeconds = 0,
+                    hangupWindowSec = 0,
+                    hangupDeadlineElapsedMs = 0L,
                     callEndsAtElapsedMs = SystemClock.elapsedRealtime() + s.sessionLimitSec * 1000L,
                     transcriptText = "",
                     callUsesVideo = callVideo,
@@ -2098,6 +4607,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 else -> "audio (main chat, audio setting)"
             },
         )
+        lastCallVoiceMs = SystemClock.elapsedRealtime()
+        lastCallBusyMs = lastCallVoiceMs
+        userSpeechStartedMs = 0L
+        lastReplyWasQuestion = false
         recordCallStart(source, callVideo)
         if (source == "wake") {
             // False-accept watchdog (wake-started calls
@@ -2110,24 +4623,24 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             falseAcceptProbe = probe
             falseAcceptProbeGen = callGen
             scope.launch {
-                var connectedAtMs = 0L
-                var waitedMs = 0L
-                while (isCallGenActive(callGen) && waitedMs < 20_000L) {
-                    val phase = _state.value.callPhase
-                    if (phase != CallPhase.CONNECTING && phase != CallPhase.WAKING_VM &&
-                        phase != CallPhase.IDLE
-                    ) {
-                        connectedAtMs = SystemClock.elapsedRealtime()
-                        break
-                    }
-                    delay(100L)
-                    waitedMs += 100L
-                }
-                if (connectedAtMs == 0L) return@launch
+                // Count only time spent LISTENING toward the
+                // window. Wall-clock from connect cut real
+                // calls mid-reply: the greeting plus a long
+                // answer easily exceeds 12s while the user is
+                // still just listening and has had no chance
+                // to speak yet (Rakuten Hand 5G, 2026-12-31).
+                // While Muse speaks or thinks, the window
+                // pauses; a false accept still gets hung up
+                // after 12s of actual listening with no
+                // voice-level input.
+                var listeningMs = 0L
                 while (isCallGenActive(callGen)) {
+                    if (falseAcceptProbe !== probe) return@launch
                     if (probe.heardVoice) return@launch
-                    val elapsed = SystemClock.elapsedRealtime() - connectedAtMs
-                    if (probe.shouldAutoHangup(elapsed)) {
+                    if (_state.value.callPhase == CallPhase.LISTENING) {
+                        listeningMs += 200L
+                    }
+                    if (probe.shouldAutoHangup(listeningMs)) {
                         diagLog(
                             "Diag: False-accept watchdog: no voice-level input" +
                                 " (maxRms=" + probe.maxRms.toInt() + "), auto hangup",
@@ -2158,6 +4671,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             var track: AndroidPcm24kTrack? = null
             var voiceLinkStop: CompletableDeferred<Unit>? = null
             val callStartMs = SystemClock.elapsedRealtime()
+            var finishedReason: String? = null
             try {
                 val ownerKey = pairing.pairingId
                 val apiRoot = ServerHosts.apiRoot(pairing.apiUrlV2)
@@ -2189,7 +4703,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                 _state.update { s ->
                                     if (isCallGenActive(callGen)) s.copy(
                                         errorSeverity = ErrorSeverity.NETWORK_WARNING,
-                                        errorMessage = "トークンを更新できませんでした。しばらくして再試行してください。",
+                                        errorMessage = L10n.t("トークンを更新できませんでした。しばらくして再試行してください。", "Could not refresh the token. Please retry later."),
                                     ) else s
                                 }
                                 return null
@@ -2205,7 +4719,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                 if (isCallGenActive(callGen)) {
                                     s.copy(
                                         errorSeverity = ErrorSeverity.NETWORK_WARNING,
-                                        errorMessage = if (isNetworkOnline()) "Muse VM一覧を取得できませんでした (HTTP ${status ?: "接続失敗"})" else "Wi-Fiが切断されています",
+                                        errorMessage = if (isNetworkOnline()) "Muse VM一覧を取得できませんでした (HTTP ${status ?: "接続失敗"})" else L10n.t("Wi-Fiが切断されています", "Wi-Fi is disconnected"),
                                     )
                                 } else s
                             }
@@ -2219,7 +4733,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                 if (isCallGenActive(callGen)) {
                                     s.copy(
                                         errorSeverity = ErrorSeverity.NETWORK_WARNING,
-                                        errorMessage = "接続先Muse VM IDが解決できませんでした",
+                                        errorMessage = L10n.t("接続先Muse VM IDが解決できませんでした", "Could not resolve the Muse VM ID"),
                                     )
                                 } else s
                             }
@@ -2291,7 +4805,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         if (isCallGenActive(callGen)) {
                             s.copy(
                                 errorSeverity = ErrorSeverity.NETWORK_WARNING,
-                                errorMessage = "Muse VMへの接続がタイムアウトしました。しばらくして再試行してください。",
+                                errorMessage = L10n.t("Muse VMへの接続がタイムアウトしました。しばらくして再試行してください。", "Connection to the Muse VM timed out. Please retry later."),
                             )
                         } else s
                     }
@@ -2325,10 +4839,199 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     }
                 }
 
+                // The SDK's CallSilenceTimer has fixed internal
+                // timeouts (7s initial / 15s / 30s after a
+                // question) with no setter, and the SDK exposes
+                // no "user started speaking" event: the server's
+                // input_audio_buffer.speech_started only reaches
+                // silenceTimer.speech() inside the SDK. The app
+                // therefore owns the silence policy (settings:
+                // 無音で終了) and hangs up itself at the chosen
+                // limit (0 = never), while using the SDK timer
+                // as a speech-started detector:
+                //
+                // primeSilenceTimer() parks the SDK timer in its
+                // last-5s display state (displayed = 5, 4.9s
+                // left) and re-parks it every 2s so it never
+                // expires on its own. When the SDK then calls
+                // speech() — on speech_started, on sustained
+                // mic level, or on turn_started — its next
+                // watchdog tick recomputes a full 15s remaining
+                // and publishes onCountdown(0). That 0, seen
+                // while LISTENING and not right after Muse was
+                // busy (busy ticks publish the same 0), means
+                // the user just started talking: clear the
+                // app countdown at once instead of waiting for
+                // the utterance to end. Mic-RMS detection in
+                // the capture loop stays as a second input;
+                // on the Rakuten Hand its 120 RMS bar is rarely
+                // crossed, which is why the countdown used to
+                // stop only when speech ended.
+                // When primeSilenceTimer last parked the SDK
+                // timer (kept for diagnostics). layout35 removed
+                // the anti-artifact guard windows that used it:
+                // they swallowed genuine speech starts and the
+                // countdown ran mid-speech (see below). A busy
+                // tick right after a park can still publish
+                // onCountdown(0) as an artifact, but the 10s
+                // hold cap in the watchdog bounds that.
+                val lastPrimeMs = java.util.concurrent.atomic.AtomicLong(0L)
                 val silenceTimer = CallSilenceTimer { seconds ->
-                    if (isCallGenActive(callGen)) {
-                        _state.update { if (isCallGenActive(callGen)) it.copy(hangupSeconds = seconds) else it }
-                        Log.i(TAG, "Silence countdown: $seconds")
+                    if (seconds == 0 && isCallGenActive(callGen) &&
+                        _state.value.callPhase == CallPhase.LISTENING
+                    ) {
+                        val nowMs = SystemClock.elapsedRealtime()
+                        // layout35: no prime/busy guard window
+                        // here. The old guards (400ms after a
+                        // re-park, 700ms after Muse was busy)
+                        // swallowed this one-shot display flip
+                        // for genuine speech starts in those
+                        // windows (e.g. a quick reply right
+                        // after Muse finished); displayed was
+                        // already 0 afterwards and every later
+                        // re-park re-published inside the prime
+                        // window, so the flip was never accepted
+                        // while the user kept talking — the
+                        // yellow frame swept down mid-speech and
+                        // only stopped at utterance end (turn ->
+                        // busy). Accepting a rare busy-tick
+                        // artifact instead only holds the
+                        // countdown for the capped 10s below and
+                        // resumes from holdUntil, the safe side.
+                        lastCallVoiceMs = nowMs
+                        userSpeechStartedMs = nowMs
+                        _state.update { st ->
+                            if (isCallGenActive(callGen)) {
+                                st.copy(
+                                    hangupSeconds = 0,
+                                    hangupWindowSec = 0,
+                                    hangupDeadlineElapsedMs = 0L,
+                                )
+                            } else st
+                        }
+                    }
+                }
+                fun primeSilenceTimer() {
+                    lastPrimeMs.set(SystemClock.elapsedRealtime())
+                    silenceTimer.speech()
+                    // Park 10.1s into the 15s timeout: 4.9s
+                    // remain, so the published display is 5.
+                    silenceTimer.expired(
+                        false,
+                        System.nanoTime() / 1_000_000L - 10_100L,
+                    )
+                }
+                launch {
+                    while (isCallGenActive(callGen)) {
+                        primeSilenceTimer()
+                        delay(2_000L)
+                    }
+                }
+                launch {
+                    var prevPhase = CallPhase.IDLE
+                    while (isCallGenActive(callGen)) {
+                        delay(200L)
+                        if (!isCallGenActive(callGen)) break
+                        val nowMs = SystemClock.elapsedRealtime()
+                        val phase = _state.value.callPhase
+                        if (phase != CallPhase.LISTENING) {
+                            lastCallBusyMs = nowMs
+                            userSpeechStartedMs = 0L
+                        } else {
+                            if (prevPhase != CallPhase.LISTENING) {
+                                // Re-arm speech-started detection
+                                // right away; busy ticks will
+                                // have cleared the parked display.
+                                primeSilenceTimer()
+                            }
+                            val speechStartMs = userSpeechStartedMs
+                            if (speechStartMs != 0L) {
+                                // The user is mid-utterance (or
+                                // was, with no turn following):
+                                // keep the silence clock at zero
+                                // until the phase leaves LISTENING,
+                                // but only for 10s past the speech
+                                // start. A genuine utterance ends
+                                // in a turn (phase leaves LISTENING)
+                                // well inside that; a stray
+                                // speech_started (echo, busy-tick
+                                // artifact) must not suppress the
+                                // countdown for a minute, which is
+                                // what layout14 did on device: the
+                                // frame never appeared. On expiry
+                                // the silence clock resumes from
+                                // speechStart+10s, not from now, so
+                                // the frame still comes up promptly.
+                                val holdUntilMs = speechStartMs + 10_000L
+                                if (nowMs <= holdUntilMs) {
+                                    lastCallVoiceMs = nowMs
+                                } else {
+                                    if (lastCallVoiceMs < holdUntilMs) {
+                                        lastCallVoiceMs = holdUntilMs
+                                    }
+                                    userSpeechStartedMs = 0L
+                                }
+                            }
+                        }
+                        prevPhase = phase
+                        val chosenSec = _state.value.silenceTimeoutSec
+                        var showSec = 0
+                        var windowSec = 0
+                        var deadlineMs = 0L
+                        if (chosenSec > 0 && phase == CallPhase.LISTENING) {
+                            val effectiveSec = if (lastReplyWasQuestion) {
+                                minOf(chosenSec * 2, 240)
+                            } else {
+                                chosenSec
+                            }
+                            val lastActivityMs = maxOf(lastCallVoiceMs, lastCallBusyMs)
+                            val remainingMs = effectiveSec * 1000L - (nowMs - lastActivityMs)
+                            if (remainingMs <= 0L) {
+                                diagLog(
+                                    "Diag: Silence timeout (" + effectiveSec +
+                                        "s, setting=" + chosenSec + "s), auto hangup",
+                                )
+                                hangupCall("idle_timeout")
+                                break
+                            }
+                            // Publish the countdown from the frame
+                            // lead (settings) or the last 5s for
+                            // the header text, whichever is
+                            // earlier; the header text follows the
+                            // same lead so frame and text start
+                            // together. The frame window never
+                            // exceeds the effective limit, so a
+                            // lead longer than the silence setting
+                            // just shows the frame for the whole
+                            // listening stretch, sweeping from full.
+                            val leadSec = _state.value.countdownFrameLeadSec
+                            val publishSec = maxOf(leadSec, 5)
+                            if (remainingMs <= publishSec * 1000L) {
+                                showSec = ((remainingMs + 999L) / 1000L).toInt()
+                                windowSec = if (leadSec > 0) {
+                                    minOf(leadSec, effectiveSec)
+                                } else {
+                                    0
+                                }
+                                deadlineMs = lastActivityMs + effectiveSec * 1000L
+                            }
+                        }
+                        if (_state.value.hangupSeconds != showSec ||
+                            _state.value.hangupWindowSec != windowSec ||
+                            _state.value.hangupDeadlineElapsedMs != deadlineMs
+                        ) {
+                            _state.update {
+                                if (isCallGenActive(callGen)) {
+                                    it.copy(
+                                        hangupSeconds = showSec,
+                                        hangupWindowSec = windowSec,
+                                        hangupDeadlineElapsedMs = deadlineMs,
+                                    )
+                                } else {
+                                    it
+                                }
+                            }
+                        }
                     }
                 }
                 var activeRespId: String? = null
@@ -2362,9 +5065,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                     }
                                 }
                                 is VoiceCallEvent.WorkingChanged -> {
+                                    if (ev.working) {
+                                        disarmFalseAcceptWatchdog(callGen)
+                                        lastCallBusyMs = SystemClock.elapsedRealtime()
+                                        userSpeechStartedMs = 0L
+                                    }
                                     _state.update { s ->
                                         if (!isCallGenActive(callGen) || s.callPhase == CallPhase.IDLE) s
-                                        else if (ev.working && s.callPhase != CallPhase.SPEAKING) s.copy(callPhase = CallPhase.THINKING)
+                                        else if (ev.working) s.copy(callPhase = CallPhase.THINKING)
                                         else if (!ev.working && s.callPhase == CallPhase.THINKING) s.copy(callPhase = CallPhase.LISTENING)
                                         else s
                                     }
@@ -2372,11 +5080,18 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                 is VoiceCallEvent.TranscriptDelta -> {
                                     val cleaned = sanitizeDisplayText(ev.text)
                                     if (ev.responseId != activeRespId) {
+                                        if (activeRespId != null && ev.responseId != null) {
+                                            disarmFalseAcceptWatchdog(callGen)
+                                        }
                                         activeRespId = ev.responseId
                                         if (transcriptBuilder.isNotEmpty()) transcriptBuilder.append("\n\n")
                                     }
                                     transcriptBuilder.append(cleaned)
                                     silenceTimer.reply(transcriptBuilder.takeLast(32).toString())
+                                    lastCallBusyMs = SystemClock.elapsedRealtime()
+                                    lastReplyWasQuestion = isQuestionReply(
+                                        transcriptBuilder.takeLast(32).toString(),
+                                    )
                                     val textNow = transcriptBuilder.toString().takeLast(2400)
                                     _state.update { s ->
                                         if (isCallGenActive(callGen) && s.callPhase != CallPhase.IDLE) {
@@ -2388,6 +5103,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                     val cleaned = sanitizeDisplayText(ev.text)
                                     if (cleaned.isNotEmpty()) {
                                         silenceTimer.reply(cleaned)
+                                        lastCallBusyMs = SystemClock.elapsedRealtime()
+                                        lastReplyWasQuestion = isQuestionReply(cleaned)
                                         if (transcriptBuilder.isEmpty()) {
                                             transcriptBuilder.append(cleaned)
                                         }
@@ -2402,6 +5119,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                     _state.update { s ->
                                         if (!isCallGenActive(callGen) || s.callPhase == CallPhase.IDLE) s
                                         else {
+                                            if (ev.speaking) {
+                                                lastCallBusyMs = SystemClock.elapsedRealtime()
+                                            }
                                             val nextPhase = when {
                                                 ev.speaking -> CallPhase.SPEAKING
                                                 s.callPhase == CallPhase.SPEAKING -> CallPhase.LISTENING
@@ -2418,7 +5138,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                         } else s
                                     }
                                 }
-                                is VoiceCallEvent.InputSuppressed -> Unit
+                                is VoiceCallEvent.InputSuppressed -> {
+                                    userSpeechStartedMs = 0L
+                                }
                             }
                         },
                     )
@@ -2474,7 +5196,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                         _state.update { s ->
                                             if (!isCallGenActive(callGen) || s.callPhase == CallPhase.IDLE) s
                                             else {
-                                                val nextPhase = if (ev.speaking) CallPhase.SPEAKING else CallPhase.LISTENING
+                                                if (ev.speaking) {
+                                                lastCallBusyMs = SystemClock.elapsedRealtime()
+                                            }
+                                            val nextPhase = if (ev.speaking) CallPhase.SPEAKING else CallPhase.LISTENING
                                                 s.copy(micRms = ev.micRms, callPhase = nextPhase)
                                             }
                                         }
@@ -2487,6 +5212,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             currentVideoCall = vcall
                         }
                         val reason = vcall.run(pcmSource, track!!)
+                        finishedReason = reason
                         Log.i(TAG, "Call finished: $reason")
                     } else {
                         val vcall = buildCall(session, usedPrewarmed)
@@ -2495,6 +5221,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             currentVoiceCall = vcall
                         }
                         val reason = vcall.run(pcmSource, track!!)
+                        finishedReason = reason
                         Log.i(TAG, "Call finished: $reason")
                     }
                 }
@@ -2535,7 +5262,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     _state.update {
                         it.copy(
                             errorSeverity = ErrorSeverity.NETWORK_WARNING,
-                            errorMessage = "通話エラー: ${e.message ?: "切断されました"}",
+                            errorMessage = L10n.t("通話エラー: ${e.message ?: "切断されました"}", "Call error: ${e.message ?: "disconnected"}"),
                         )
                     }
                 }
@@ -2566,6 +5293,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         it.copy(
                             callPhase = CallPhase.IDLE,
                             hangupSeconds = 0,
+                            hangupWindowSec = 0,
+                            hangupDeadlineElapsedMs = 0L,
                             callEndsAtElapsedMs = 0L,
                             micRms = 0,
                             callUsesVideo = false,
@@ -2578,7 +5307,17 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         ensurePrewarmedVoiceLink(delayMs = 500L)
                         triggerAvatarSync(delayMs = 1_500L)
                     }
-                    recordCallEnd("finished", callEndMaxRms)
+                    // Carry the SDK's own end reason
+                    // (idle_timeout / overall_timeout /
+                    // ready_timeout / ...) into the detection
+                    // log instead of a generic "finished", so
+                    // a cut call can be told apart from a
+                    // false-accept auto-hangup afterwards.
+                    recordCallEnd(
+                        finishedReason?.replace(' ', '_')?.takeIf { it.isNotBlank() }
+                            ?: "finished",
+                        callEndMaxRms,
+                    )
                     callEndMaxRms = null
                     falseAcceptProbe = null
                     falseAcceptProbeGen = 0L
@@ -2643,6 +5382,26 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
+    /** layout35: clean shutdown for the settings "アプリを終了"
+     *  button, so the owner can stop the app before an
+     *  overwrite install instead of updating it while it runs.
+     *  Stops call / security watch / camera preview / speech /
+     *  web setup. Pairing and settings on disk are untouched,
+     *  so the next launch comes up paired as usual. The
+     *  activity stops the foreground service and finishes. */
+    fun shutdownForExit() {
+        diagLog("Diag: Shutdown for exit requested")
+        try { hangupCall("app_exit") } catch (_: Exception) {}
+        try { stopSecurityMode("app_exit") } catch (_: Exception) {}
+        try { stopPhotoReplySpeech("app_exit") } catch (_: Exception) {}
+        try { closeSoundPlayer() } catch (_: Exception) {}
+        try { stopWebSetup() } catch (_: Exception) {}
+        scope.launch {
+            try { CameraController.close() } catch (_: Exception) {}
+            try { CameraController.closeSecurity() } catch (_: Exception) {}
+        }
+    }
+
     fun hangupCall(reason: String = "user_hangup") {
         diagLog("Diag: hangupCall reason=" + reason)
         var jobToCancel: Job? = null
@@ -2676,6 +5435,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             it.copy(
                 callPhase = CallPhase.IDLE,
                 hangupSeconds = 0,
+                hangupWindowSec = 0,
+                hangupDeadlineElapsedMs = 0L,
                 callEndsAtElapsedMs = 0L,
                 micRms = 0,
                 callUsesVideo = false,
@@ -2844,6 +5605,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         ensureAvatarSyncLoop()
         ensureDiagWatch()
         ensureBoardLoop()
+        ensureNightScheduleLoop()
         if (_state.value.hasMicPermission) {
             ensureAudioLoop()
         }
@@ -2883,15 +5645,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         boardJob = scope.launch {
             while (isActive) {
                 val cycleMs = infoIntervalMs(LocalDateTime.now())
-                try {
-                    if (_state.value.boardEnabled && _state.value.callPhase == CallPhase.IDLE) {
-                        refreshBoard()
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Board refresh failed", e)
-                }
+                // layout22: anniversaries first. The snapshot is
+                // in-memory only, so after a process restart
+                // (app update) the card stays hidden until this
+                // fetch lands; running it after refreshBoard's
+                // many weather fetches left the card missing for
+                // minutes on the real device (layout21).
                 try {
                     if (_state.value.boardEnabled && _state.value.callPhase == CallPhase.IDLE) {
                         refreshAnniversaries()
@@ -2902,13 +5661,30 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     Log.w(TAG, "Anniversary refresh failed", e)
                 }
                 try {
+                    if (_state.value.boardEnabled && _state.value.callPhase == CallPhase.IDLE) {
+                        refreshBoard()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Board refresh failed", e)
+                }
+                try {
                     refreshCalendar()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Calendar refresh failed", e)
                 }
-                delay(cycleMs)
+                // layout22: while today's anniversaries are
+                // still missing (fetch failed / not yet run),
+                // retry soon instead of waiting out the whole
+                // board cycle (hourly at night).
+                val annivMissing = _state.value.boardEnabled &&
+                    _state.value.anniversaries.let {
+                        it.dateIso != LocalDate.now().toString() || it.items.isEmpty()
+                    }
+                delay(if (annivMissing) minOf(cycleMs, 60_000L) else cycleMs)
             }
         }
     }
@@ -2928,10 +5704,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val todayIso = today.toString()
         val current = _state.value.anniversaries
         if (current.dateIso == todayIso && current.items.isNotEmpty()) return
-        val body = boardHttpGet(AnniversaryUrls.apiUrl(today), 15_000, BoardUrls.BOARD_UA)
+        val english = _state.value.englishUi
+        val body = boardHttpGet(AnniversaryUrls.apiUrl(today, english), 15_000, BoardUrls.BOARD_UA)
         val items = if (body != null) {
             try {
-                parseAnniversaryApiBody(body)
+                parseAnniversaryApiBody(body, english)
             } catch (e: Exception) {
                 Log.w(TAG, "Anniversary parse failed", e)
                 null
@@ -2941,6 +5718,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         if (items != null) {
             _state.update { it.copy(anniversaries = AnniversarySnapshot(items, todayIso)) }
+            // layout22: persist for restart survival (see
+            // loadPersistedPrefs).
+            try {
+                prefs()?.edit()
+                    ?.putString(KEY_ANNIVERSARY_DATE, todayIso)
+                    ?.putBoolean(KEY_ANNIVERSARY_ENGLISH, english)
+                    ?.putString(KEY_ANNIVERSARY_ITEMS, JSONArray(items).toString())
+                    ?.apply()
+            } catch (_: Exception) {
+            }
             diagLog("Diag: Anniversaries updated date=$todayIso count=${items.size}")
         } else if (current.dateIso != todayIso && current.items.isNotEmpty()) {
             _state.update { it.copy(anniversaries = AnniversarySnapshot()) }
@@ -3019,8 +5806,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
     private fun refreshBoard() {
         val master = loadAreaMaster()
-        val prefOptions = master?.offices ?: _state.value.boardPrefOptions
+        // layout36: overseas cities follow the prefectures.
+        val prefOptions = (master?.offices ?: _state.value.boardPrefOptions
+            .filter { !it.code.startsWith(BoardRegion.INTL_PREFIX) }) + intlCityOptions()
         val region = _state.value.boardRegion
+        if (region != null && region.isInternational) {
+            refreshBoardIntl(region, prefOptions)
+            return
+        }
         if (region == null) {
             updateRegionOptions(prefOptions, emptyList(), emptyList())
             if (_state.value.board != BoardSnapshot()) {
@@ -3256,6 +6049,89 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         updateRegionOptions(prefOptions, areaOptions, cityOptions)
     }
 
+    /** layout36: overseas-city board refresh. Daily forecast,
+     *  current temperature and the precipitation sentence all
+     *  come from Open-Meteo at the city's preset coordinates;
+     *  there are no JMA warnings. The precip sentence is built
+     *  against the city's own clock (utc_offset_seconds). */
+    private fun refreshBoardIntl(region: BoardRegion, prefOptions: List<RegionOption>) {
+        val stale = applyBoardStaleness(_state.value.board, System.currentTimeMillis())
+        if (stale.hidWeekly || stale.hidPrecip || stale.hidWarnings) {
+            _state.update { it.copy(board = stale.board) }
+        }
+        val nowMs = System.currentTimeMillis()
+        if (_state.value.board.weekly.isEmpty() ||
+            nowMs - _state.value.board.forecastFetchedAtMs >= 55 * 60_000L
+        ) {
+            val body = boardHttpGet(
+                BoardUrls.openMeteoDailyUrl(region.lat, region.lon),
+                15_000, BoardUrls.BOARD_UA,
+            )
+            if (body != null && regionStillCurrent(region)) {
+                try {
+                    val days = parseOpenMeteoDaily(body)
+                    if (days.isNotEmpty()) {
+                        _state.update {
+                            it.copy(
+                                board = it.board.copy(
+                                    weekly = days,
+                                    forecastFetchedAtMs = System.currentTimeMillis(),
+                                )
+                            )
+                        }
+                        diagLog("Diag: Board intl forecast updated days=" + days.size)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Board intl forecast parse failed", e)
+                }
+            }
+        }
+        val meteoBody = boardHttpGet(
+            BoardUrls.openMeteoUrl(region.lat, region.lon, timezone = "auto"),
+            15_000, BoardUrls.BOARD_UA,
+        )
+        if (meteoBody != null && regionStillCurrent(region)) {
+            try {
+                val tempC = try {
+                    parseCurrentTemp(meteoBody)
+                } catch (_: Exception) {
+                    null
+                }
+                if (tempC != null && tempC != _state.value.board.currentTempC) {
+                    _state.update {
+                        it.copy(board = it.board.copy(currentTempC = tempC))
+                    }
+                }
+                val offsetSec = try {
+                    org.json.JSONObject(meteoBody).optLong("utc_offset_seconds", 0L)
+                } catch (_: Exception) {
+                    0L
+                }
+                val cityNow = java.time.LocalDateTime.ofEpochSecond(
+                    System.currentTimeMillis() / 1000 + offsetSec, 0, java.time.ZoneOffset.UTC,
+                )
+                val text = buildPrecipText(meteoBody, cityNow)
+                if (text != null) {
+                    _state.update {
+                        it.copy(
+                            board = it.board.copy(
+                                precipText = text,
+                                precipFetchedAtMs = System.currentTimeMillis(),
+                            )
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Board intl precip parse failed", e)
+            }
+        }
+        updateRegionOptions(
+            prefOptions,
+            listOf(RegionOption(region.areaCode, region.prefName)),
+            listOf(RegionOption(region.cityCode, region.cityName)),
+        )
+    }
+
     /** Resolves (and caches) the AMeDAS station code for a
      *  temperature point name. The station table is cached on
      *  disk like the area master and only fetched when the point
@@ -3395,7 +6271,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             if (s.isPaired && s.linkConnected) {
                 s.copy(
                     linkConnected = false,
-                    linkStatusText = "${s.museName} 再接続中...",
+                    linkStatusText = L10n.t("${s.museName} 再接続中...", "Reconnecting to ${s.museName}..."),
                 )
             } else {
                 s
@@ -3604,7 +6480,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     pairedUsername = pairingUsername,
                     museName = name,
                     linkConnected = true,
-                    linkStatusText = "$name 接続済み",
+                    linkStatusText = L10n.t("$name 接続済み", "Connected to $name"),
                     avatarAssets = if (!sameOwner) {
                         diskAvatar
                     } else if (prev.avatarAssets.ownerKey == ownerKey && prev.avatarAssets.hasAnyMedia) {
@@ -3642,7 +6518,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 val pairing = st?.loadPairing()
                 if (st == null || pairing == null) {
                     activeLinkOwnerKey = ""
-                    _state.update { it.copy(linkConnected = false, linkStatusText = "未ペアリング") }
+                    _state.update { it.copy(linkConnected = false, linkStatusText = L10n.t("未ペアリング", "Not paired")) }
                     delay(3000L)
                     continue
                 }
@@ -3653,9 +6529,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         _state.update {
                             it.copy(
                                 linkConnected = false,
-                                linkStatusText = "Wi-Fi未接続",
+                                linkStatusText = L10n.t("Wi-Fi未接続", "Wi-Fi not connected"),
                                 errorSeverity = ErrorSeverity.NETWORK_WARNING,
-                                errorMessage = "Wi-Fiが切断されています",
+                                errorMessage = L10n.t("Wi-Fiが切断されています", "Wi-Fi is disconnected"),
                             )
                         }
                     }
@@ -3673,7 +6549,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         _state.update {
                             it.copy(
                                 linkConnected = false,
-                                linkStatusText = "認証更新待機中",
+                                linkStatusText = L10n.t("認証更新待機中", "Waiting for auth refresh"),
                                 errorSeverity = ErrorSeverity.NETWORK_WARNING,
                                 errorMessage = if (rotResult.first) {
                                     "サーバーでトークンが拒否されました。しばらくして再試行します。"
@@ -3690,7 +6566,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 val vmId = chosen?.let { MuseApi.vmSessionId(it) } ?: ""
                 if (chosen == null || vmId.isEmpty()) {
                     if (st.matchesPairing(ownerKey)) {
-                        _state.update { it.copy(linkConnected = false, linkStatusText = "VM取得待機中") }
+                        _state.update { it.copy(linkConnected = false, linkStatusText = L10n.t("VM取得待機中", "Waiting for VM")) }
                     }
                     delay(backoffMs)
                     backoffMs = (backoffMs * 2).coerceAtMost(60_000L)
@@ -3711,6 +6587,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     registerDevice = true,
                     ownerGuard = { st.matchesPairing(ownerKey) },
                     onRegistered = { resolvedMuseName ->
+                      try {
                         handleControlRegistered(
                             ownerKey = ownerKey,
                             pairingUsername = pairing.username,
@@ -3722,12 +6599,28 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             resolvedMuseName = resolvedMuseName,
                             sessionSeq = sessionSeq,
                         )
+                      } catch (e: Exception) {
+                        Log.e(TAG, "handleControlRegistered failed", e)
+                        recordCrash("on-registered", e)
+                      }
                     },
                     commands = { buildDeviceCommands(this, ownerKey, runtimeSoundPlayer) },
                     crashReports = st.crashReports,
                 )
 
-                val outcome = runControlSession(ownerKey, session, stopDef)
+                // layout33: a session-construction / run failure
+                // (e.g. the layout29 guide-length throw) must not
+                // kill the link loop job; record it and fall
+                // through to the normal backoff/reconnect path.
+                val outcome = try {
+                    runControlSession(ownerKey, session, stopDef)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "control session failed", e)
+                    recordCrash("link-session", e)
+                    LinkOutcome.CLOSED
+                }
                 if (!isActive) break
                 if (!st.matchesPairing(ownerKey)) continue
 
@@ -3786,7 +6679,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             if (hasLiveControlSession(ownerKey)) s
             else s.copy(
                 linkConnected = false,
-                linkStatusText = if (s.isPaired) "${s.museName} 再接続中..." else "未ペアリング",
+                linkStatusText = if (s.isPaired) "${s.museName} 再接続中..." else L10n.t("未ペアリング", "Not paired"),
             )
         }
         return outcome
@@ -3822,7 +6715,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 pairedOwnerKey = "",
                 pairedUsername = "",
                 linkConnected = false,
-                linkStatusText = "未ペアリング",
+                linkStatusText = L10n.t("未ペアリング", "Not paired"),
                 avatarAssets = AvatarAssets(),
                 museName = "Muse",
                 pinnedNotice = "",
@@ -3886,13 +6779,30 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         } else {
             """# ${identity.modelName}
 
-An Android smartphone running Echo Muse as a standby voice terminal with local Hey Muse wake-word detection.
+Android smartphone running Kiosk Muse as a standby voice terminal.
 
-- Supports hands-free realtime voice conversations and live captions on screen.
-- Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
-- Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
-- Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds)."""
+- Voice: hands-free realtime conversation, live captions, Hey Muse wake word.
+- `echomuse.health`: sdk_version, uptime, memory, wake-word status. `display.card`: pin/clear a short note on the standby screen. `sound.play`: play an MP3 from this VM (max 512 KiB, 30s).
+- Camera "look at this" (only when user wants to show something: 「見て」「これ見て」「撮って」「これ何？」): `camera.preview` to frame it, then on 「撮って」 again `camera.snapshot` (pass question as `message`); photo posts to destination chat. 「やめて」=`camera.cancel`. Never open camera uninvited.
+- Photo reply voice (写真の返事): reply to a `camera.snapshot` photo goes to destination chat, but this device's voice call cannot see it. So ALSO speak it on device in YOUR OWN Muse voice: check `camera.status` photo_reply_speech_enabled is ON (OFF = do not play), synthesize Japanese MP3 with your TTS at standard speed 100, in your own speaking voice (default; do NOT specify another voice such as Aria), play via `sound.play` (MP3, <=512KiB, <=30s; long reply = short spoken summary, details in chat). Only if synthesis/playback fails, fall back to `speech.say` (device TTS). Normal snapshots only: NEVER speak replies to security-burst (防犯連写) or `camera.remote` (遠隔撮影) photos.
+- Photo search (Googleレンズ風): when asked 「調べて」about a snapshot, do not stop at describing it. If product name/model/text is identifiable, web-search or shopping-search it; put price/links/sources in chat with links, speak only a short result. If unidentifiable, say so.
+- Security (防犯): 「防犯モードにして」「行ってきます」=`security.start` (optional `wait_minutes`); motion sends burst photos to destination chat; watch continues after call ends. 「ただいま」「防犯切って」=`security.stop`. Works remotely too.
+- Remote capture (遠隔撮影): 「部屋の写真送って」from main phone/away = `camera.remote` (silent burst, remote settings; optional `message`/`count`/`interval_seconds`), security on or off. Claim success only after photos arrive.
+- Camera-off flow: if preview/snapshot/remote/security.start fails `camera_off`, do NOT silently give up or enable. Ask 「カメラがオフになってるよ。オンにしようか？」, wait for OK, then `camera.enable` and retry. User may also press the top-right camera button. Order: confirm -> enable -> execute.
+- `camera.enable` / `camera.set_enabled` flip toggle remotely (banner + red button on device). `camera_permission` failure = user must tap camera button on device once first. Never enable without user intent.
+- Status: 「キオスクのカメラどうなってる？」-> `camera.status` first, answer from real values, do not guess.
+- Remote settings: `camera.settings.update` with only changed fields (normal/remote/security_quality=最高/高/中/低, remote/security burst_count & interval_seconds, security_start_delay_minutes, security_alarm_enabled, security_sensitivity, security_cooldown_seconds, security_daily_limit). Confirm from returned values.
+- Night mode (夜間モード): 「夜間モードにして/切って」=`night.set` (enabled); auto on/off schedule = `night.schedule.update` (enabled, start_time/end_time "HH:MM"); 「夜間モードどうなってる？」=`night.status` first.
+- Mic (マイク): 「マイクオン/オフにして」=`mic.set` (enabled); 「マイクどうなってる？」=`mic.status` first. Hardware mute cannot be released remotely."""
         }
+
+    internal fun truncateGuideUtf8(guide: String, maxBytes: Int): String {
+        val bytes = guide.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= maxBytes) return guide
+        var end = maxBytes
+        while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
+        return String(bytes, 0, end, Charsets.UTF_8)
+    }
 
     internal fun buildDeviceDescription(nodeId: String): DeviceDescription =
         buildDeviceDescription(
@@ -3907,7 +6817,10 @@ An Android smartphone running Echo Muse as a standby voice terminal with local H
             version = MuseApi.APP_VERSION,
             modelId = identity.modelId,
             modelName = identity.modelName,
-            guide = deviceGuide(identity),
+            // SDK DeviceDescription requires guide <= 4096 UTF-8
+            // bytes (layout29 exceeded it and connection init threw
+            // "Failed requirement"). Truncate defensively.
+            guide = truncateGuideUtf8(deviceGuide(identity), 4000),
         )
 
     internal fun buildDeviceCommands(
@@ -3921,12 +6834,160 @@ An Android smartphone running Echo Muse as a standby voice terminal with local H
             }
             return executeDeviceCommand(cmdName, params, ownerKey)
         }
+        // layout33: every device-command handler runs through
+        // here so an unexpected exception becomes a recorded
+        // CommandFailure reply instead of propagating into
+        // the SDK dispatcher / UI state path.
+        suspend fun guarded(
+            cmdName: String,
+            block: suspend () -> JSONObject,
+        ): JSONObject {
+            if (store?.matchesPairing(ownerKey) != true) {
+                throw CommandFailure("unpaired", "unpaired")
+            }
+            return try {
+                block()
+            } catch (e: CommandFailure) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "device command $cmdName failed", e)
+                recordCrash("command:$cmdName", e)
+                throw CommandFailure(
+                    "internal_error",
+                    cmdName + " の実行中にエラーが発生しました: " + (e.message ?: e.javaClass.simpleName),
+                )
+            }
+        }
         return listOf(
             session.soundPlayCommand(player),
             Command(
                 name = "echomuse.health",
                 description = "Report muse-gadget-android sdk_version, uptime, JVM memory usage, and Hey Muse wake-word status on Echo Show 5.",
             ) { params -> invokeGuarded("echomuse.health", params) },
+            Command(
+                name = "camera.preview",
+                description = "Open the front-camera preview overlay (stage 1 of showing Muse something). Invoke when the user asks you to look at something (見て/これ見て/撮って/これ何). The user frames the shot, then a second 「撮って」 means camera.snapshot and 「やめて」 means camera.cancel. Fails with camera_off when the on-screen camera toggle is off.",
+                timeoutMs = 30_000L,
+            ) { _ -> guarded("camera.preview") { cameraPreviewCommand() } },
+            Command(
+                name = "camera.snapshot",
+                description = "Take the front-camera photo at maximum quality and post it to the current destination chat as an image message (stage 2, after camera.preview, when the user says 「撮って」 again; also works one-shot). Pass the user's question as message so it arrives with the photo. Fails with camera_off when the on-screen camera toggle is off.",
+                optional = mapOf(
+                    "message" to Parameter(JsonType.STRING, "Caption/question to send with the photo, e.g. the user's 「これ何？」."),
+                ),
+                timeoutMs = 60_000L,
+            ) { params -> guarded("camera.snapshot") { cameraSnapshotCommand(session, params) } },
+            Command(
+                name = "camera.cancel",
+                description = "Close the front-camera preview without taking a photo (user said 「やめて」/「キャンセル」).",
+                timeoutMs = 15_000L,
+            ) { _ -> guarded("camera.cancel") { cameraCancelCommand() } },
+            Command(
+                name = "camera.remote",
+                description = "Remote burst capture (遠隔撮影): silently take burst photos with the front camera and post them to the current destination chat. Invoke when the user asks from the main phone, another chat, or while out (「部屋の写真送って」「今の部屋見せて」). Uses the remote quality/count/interval settings unless overridden. Works whether security mode is on or off. Fails with camera_off when the camera toggle is off — then ask the user 「カメラがオフになってるよ。オンにしようか？」, and only after their OK invoke camera.enable and retry. Never enable silently. Do not claim success until the photos arrive in the chat.",
+                optional = mapOf(
+                    "message" to Parameter(JsonType.STRING, "Request context to send with the first photo, e.g. the user's 「部屋の写真送って」."),
+                    "count" to Parameter(JsonType.INTEGER, "Burst count override, 1-20. Default: remote burst count setting."),
+                    "interval_seconds" to Parameter(JsonType.NUMBER, "Interval override in seconds, 0.5-10. Default: remote interval setting."),
+                ),
+                timeoutMs = 300_000L,
+            ) { params -> guarded("camera.remote") { cameraRemoteCommand(session, params) } },
+            Command(
+                name = "camera.enable",
+                description = "Turn the camera toggle ON remotely (遠隔でカメラをオン). The device screen shows a banner and the camera button turns red. Invoke when the user asks to turn the camera on from afar, or as step 1 before camera.remote / security.start after a camera_off failure. Fails with camera_permission when the CAMERA permission was never granted on the device (cannot be granted remotely; the user must tap the camera button on the device once). Never enable without the user's intent.",
+                timeoutMs = 15_000L,
+            ) { _ -> guarded("camera.enable") { cameraSetEnabledCommand(true) } },
+            Command(
+                name = "camera.set_enabled",
+                description = "Set the camera toggle remotely (enabled true = on, false = off; off also stops security mode and any remote burst). The device screen shows a banner. Same permission rule as camera.enable. Never enable without the user's intent.",
+                required = mapOf(
+                    "enabled" to Parameter(JsonType.BOOLEAN, "true to turn the camera toggle on, false to turn it off."),
+                ),
+                timeoutMs = 15_000L,
+            ) { params -> guarded("camera.set_enabled") { cameraSetEnabledCommand(params.optBoolean("enabled", false)) } },
+            Command(
+                name = "camera.status",
+                description = "Report the real camera / remote-capture / security-mode settings and state (toggle, permission, security state and wait remainder, alarm, qualities, burst counts/intervals, sensitivity, cooldown, daily limit and sent-today, preview/remote activity, destination). Invoke first when asked how the kiosk camera or settings are (「キオスクのカメラどうなってる？」) and answer from these values; do not guess.",
+                timeoutMs = 15_000L,
+            ) { _ -> guarded("camera.status") { cameraStatusCommand() } },
+            Command(
+                name = "camera.settings.update",
+                description = "Partially update camera / remote / security settings remotely (遠隔で設定変更): only the fields given change, numbers are clamped to the settings ranges, and the full updated status is returned. Invoke when the user asks from afar (「遠隔の枚数を10枚にして」「警報切って」) and confirm from the returned values before saying it changed. The camera toggle is not included — use camera.enable / camera.set_enabled. Qualities are 最高/高/中/低 (or MAX/HIGH/MEDIUM/LOW).",
+                optional = mapOf(
+                    "normal_quality" to Parameter(JsonType.STRING, "Normal snapshot quality: 最高/高/中/低."),
+                    "remote_quality" to Parameter(JsonType.STRING, "Remote capture quality: 最高/高/中/低."),
+                    "security_quality" to Parameter(JsonType.STRING, "Security burst quality: 最高/高/中/低."),
+                    "remote_burst_count" to Parameter(JsonType.INTEGER, "Remote burst count, 1-20."),
+                    "remote_interval_seconds" to Parameter(JsonType.NUMBER, "Remote burst interval in seconds, 0.5-10."),
+                    "security_burst_count" to Parameter(JsonType.INTEGER, "Security burst count, 1-20."),
+                    "security_interval_seconds" to Parameter(JsonType.NUMBER, "Security burst interval in seconds, 0.5-10."),
+                    "security_start_delay_minutes" to Parameter(JsonType.INTEGER, "Security start delay in minutes, 0-10."),
+                    "security_alarm_enabled" to Parameter(JsonType.BOOLEAN, "Spoken alarm during security bursts on/off."),
+                    "security_sensitivity" to Parameter(JsonType.INTEGER, "Motion sensitivity, 1-10."),
+                    "security_cooldown_seconds" to Parameter(JsonType.INTEGER, "Cooldown after a security burst in seconds, 10-600."),
+                    "security_daily_limit" to Parameter(JsonType.INTEGER, "Max security photos per day, 10-500."),
+                ),
+                timeoutMs = 15_000L,
+            ) { params -> guarded("camera.settings.update") { cameraSettingsUpdateCommand(params) } },
+            Command(
+                name = "security.start",
+                description = "Start security mode (防犯モード): after the configured delay (or wait_minutes override), watch for motion with the front camera and send burst photos to the current destination chat when something moves. Invoke when the user says 「防犯モードにして」「行ってきます」or asks you to watch the room, including remotely from the main phone. The watch continues in the background after the call ends. Fails with camera_off when the camera toggle is off — then ask the user 「カメラがオフになってるよ。オンにしようか？」, and only after their OK invoke camera.enable and retry. Never enable silently.",
+                optional = mapOf(
+                    "wait_minutes" to Parameter(JsonType.INTEGER, "Start-delay override in minutes, 0-10, for this arming only. Default: the saved setting."),
+                ),
+                timeoutMs = 15_000L,
+            ) { params -> guarded("security.start") { securityStartCommand(params) } },
+            Command(
+                name = "security.stop",
+                description = "Stop security mode (防犯モード終了). Invoke when the user says 「ただいま」「防犯切って」or asks to stop watching the room, including remotely from the main phone.",
+                timeoutMs = 15_000L,
+            ) { _ -> guarded("security.stop") { securityStopCommand() } },
+            Command(
+                name = "night.set",
+                description = "Turn night mode (夜間モード, dim standby screen) on or off now. Invoke when the user says 「夜間モードにして」「暗くして」「夜間モード切って」「明るくして」, including remotely. A manual change wins over the auto schedule until the next scheduled edge. The device screen shows a banner.",
+                required = mapOf(
+                    "enabled" to Parameter(JsonType.BOOLEAN, "true = night mode on (dim), false = off (normal brightness)."),
+                ),
+                timeoutMs = 15_000L,
+            ) { params -> guarded("night.set") { nightSetCommand(params) } },
+            Command(
+                name = "night.schedule.update",
+                description = "Update the night-mode auto schedule (夜間モード自動切替): enabled turns automation on/off, start_time/end_time are \"HH:MM\" local times when night mode auto-turns on/off (window may wrap past midnight, e.g. 23:00-07:00). Invoke when the user asks e.g. 「夜11時から朝7時まで自動で暗くして」. Only given fields change; confirm from returned values.",
+                optional = mapOf(
+                    "enabled" to Parameter(JsonType.BOOLEAN, "true = auto schedule on, false = off."),
+                    "start_time" to Parameter(JsonType.STRING, "Auto-on time \"HH:MM\", e.g. \"23:00\"."),
+                    "end_time" to Parameter(JsonType.STRING, "Auto-off time \"HH:MM\", e.g. \"07:00\"."),
+                ),
+                timeoutMs = 15_000L,
+            ) { params -> guarded("night.schedule.update") { nightScheduleUpdateCommand(params) } },
+            Command(
+                name = "night.status",
+                description = "Report night mode state and auto schedule (on/off now, automation enabled, start/end times). Invoke first when asked 「夜間モードどうなってる？」 and answer from these values; do not guess.",
+                timeoutMs = 15_000L,
+            ) { _ -> guarded("night.status") { nightStatusJson() } },
+            Command(
+                name = "mic.set",
+                description = "Turn the microphone on or off remotely (マイク遠隔ON/OFF). Invoke when the user asks from the main phone or while out (「マイクオンにして」「マイク切って」). Off mutes wake-word detection and call uplink; the device screen shows a banner and the mic icon follows. Fails with hardware_muted when the device hardware mute is on (cannot be released remotely).",
+                required = mapOf(
+                    "enabled" to Parameter(JsonType.BOOLEAN, "true = mic on, false = mic off (muted)."),
+                ),
+                timeoutMs = 15_000L,
+            ) { params -> guarded("mic.set") { micSetCommand(params) } },
+            Command(
+                name = "mic.status",
+                description = "Report microphone state (enabled, software/hardware mute, permission, wake-word listening). Invoke first when asked 「マイクどうなってる？」 and answer from these values; do not guess.",
+                timeoutMs = 15_000L,
+            ) { _ -> guarded("mic.status") { micStatusJson() } },
+            Command(
+                name = "speech.say",
+                description = "FALLBACK only: read text aloud with on-device Japanese TTS. For a camera.snapshot photo reply, first choice is your own Muse voice: check camera.status photo_reply_speech_enabled, synthesize Japanese MP3 at speed 100 in your own speaking voice (default; never specify another voice such as Aria), play via sound.play (<=512KiB, <=30s). Use speech.say only if synthesis/playback fails. Never for security-burst (防犯連写) or camera.remote (遠隔撮影) replies. Returns spoken=false when setting is off or no Japanese TTS; then chat reply alone is fine.",
+                required = mapOf(
+                    "text" to Parameter(JsonType.STRING, "Reply text to read aloud on the device, e.g. what the snapshot photo shows."),
+                ),
+                timeoutMs = 30_000L,
+            ) { params -> guarded("speech.say") { speechSayCommand(params) } },
             Command(
                 name = "display.card",
                 description = "Show or clear a short text note on the Echo Show 5 ambient standby display.",
@@ -4073,6 +7134,26 @@ An Android smartphone running Echo Muse as a standby voice terminal with local H
                                 falseAcceptProbeGen == activeCallGen
                             ) {
                                 probe.onFrameRms(rms)
+                            }
+                            // Silence policy: voice-level mic
+                            // input (same 120 RMS bar the SDK's
+                            // speech activity uses) counts as
+                            // the user talking. Muse's own
+                            // speaker echo also crosses it while
+                            // speaking, which only ever delays
+                            // the silence cut — the safe side.
+                            // Require sustained voice (3 frames =
+                            // 120ms): a single click or noise
+                            // burst resetting the deadline made
+                            // the countdown frame visibly grow
+                            // back mid-sweep, which looked buggy.
+                            if (isCallActive && rms >= 120.0) {
+                                callVoiceFrameStreak++
+                                if (callVoiceFrameStreak >= 3) {
+                                    lastCallVoiceMs = nowElapsed
+                                }
+                            } else {
+                                callVoiceFrameStreak = 0
                             }
                         } catch (_: Exception) {
                         }
@@ -4237,7 +7318,7 @@ class EchoMuseService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ch = NotificationChannel(
             CHANNEL_ID,
-            "Echo Muse 常駐サービス",
+            "Kiosk Muse 常駐サービス",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
             description = "Hey Muse ウェイクワード待受と Muse 接続を維持します"
@@ -4254,7 +7335,7 @@ class EchoMuseService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Echo Muse")
+            .setContentTitle("Kiosk Muse")
             .setContentText("Muse スマートディスプレイ待受中")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pi)

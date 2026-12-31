@@ -173,12 +173,19 @@ object SlideshowPolicy {
     /** How long one photo stays on the standby screen. */
     const val SLIDE_INTERVAL_MS = 30_000L
 
+    /** Selectable switch intervals (seconds) for the web setup
+     *  page; the default matches [SLIDE_INTERVAL_MS]. */
+    val INTERVAL_CHOICES_SEC = listOf(10, 30, 60, 180, 300, 600, 1800)
+    const val DEFAULT_INTERVAL_SEC = 30
+
     /** Crossfade duration (the other patterns stay in the same
      *  few-hundred-ms class so the low-power Echo stays smooth). */
     const val CROSSFADE_MS = 800L
 
-    /** The readability scrim over the photos: black at 55%. */
-    val SCRIM_COLOR: Int = 0x8C000000.toInt()
+    /** The readability scrim over the photos: black at 60%
+     *  (layout17: 55% left white text hard to read over bright
+     *  photos on the phone). */
+    val SCRIM_COLOR: Int = 0x99000000.toInt()
 
     /** Sniffs the image format from magic bytes: "jpeg", "png",
      *  or null for anything else (never saved). */

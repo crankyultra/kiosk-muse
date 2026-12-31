@@ -126,14 +126,22 @@ object DetectionLogPolicy {
  */
 object FalseAcceptPolicy {
 
-    /** How long after the call connects the watchdog waits
-     *  for a voice-level input before judging. */
-    const val WINDOW_MS = 5_000L
+    /** How much LISTENING time (Muse neither speaking nor
+     *  thinking) the watchdog waits for a voice-level input
+     *  before judging. 12s (was 5s of wall-clock from
+     *  connect): on the Rakuten Hand 5G test unit,
+     *  wake-started calls were ending almost immediately —
+     *  and even at 12s wall-clock, a greeting plus a long
+     *  reply cut the call mid-speech before the user had a
+     *  chance to talk (2026-12-31). Counting only listening
+     *  time gives the user a real 12s to speak; that phone's
+     *  mic gain is still unmeasured. */
+    const val WINDOW_MS = 12_000L
 
     /** Mic frame RMS at or above this counts as a person
      *  speaking toward the device (see the class doc for the
      *  measured basis). */
-    const val VOICE_RMS_THRESHOLD = 2_000.0
+    const val VOICE_RMS_THRESHOLD = 1_000.0
 
     /** One mic level sample, fed to [Probe] as frames arrive. */
     fun isVoiceLevel(rms: Double): Boolean = rms >= VOICE_RMS_THRESHOLD
@@ -155,11 +163,12 @@ object FalseAcceptPolicy {
 
         /**
          * True when the call should be auto-hung-up: the
-         * window has fully elapsed and no frame ever reached
-         * voice level. Before the window elapses the verdict
-         * is always false, however quiet it has been.
+         * listening window has fully elapsed and no frame
+         * ever reached voice level. Before the window
+         * elapses the verdict is always false, however quiet
+         * it has been.
          */
-        fun shouldAutoHangup(elapsedSinceConnectMs: Long): Boolean =
-            elapsedSinceConnectMs >= WINDOW_MS && !heardVoice
+        fun shouldAutoHangup(listeningMs: Long): Boolean =
+            listeningMs >= WINDOW_MS && !heardVoice
     }
 }

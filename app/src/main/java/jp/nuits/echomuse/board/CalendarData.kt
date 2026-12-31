@@ -1,5 +1,7 @@
 package jp.nuits.echomuse.board
 
+import jp.nuits.echomuse.L10n
+
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -10,10 +12,12 @@ import java.time.format.DateTimeFormatter
 
 /**
  * Calendar events for the standby "予定" card, fed by user-supplied
- * iCalendar (ICS) feeds. The user pastes one or more ICS addresses
+ * iCalendar (ICS) feeds and/or the device's synced calendars
+ * (CalendarProvider, read-only; the app never handles account
+ * credentials). The user pastes one or more ICS addresses
  * (e.g. a calendar's secret iCal URL) into the settings screen; the
  * addresses live only in the on-device preferences and never in the
- * source tree. Events from all feeds are merged.
+ * source tree. Events from all selected sources are merged.
  *
  * The card's display follows the fetch state, so the user can
  * tell the situations apart at a glance: no feed configured hides
@@ -48,6 +52,48 @@ data class CalDayGroup(
     val date: LocalDate,
     val events: List<CalEvent>,
 )
+
+/** Which calendar source(s) feed the card. Both settings stay
+ *  available; BOTH merges with duplicates removed. */
+enum class CalendarSource {
+    ICS,
+    DEVICE,
+    BOTH,
+}
+
+/** Read state of the device's synced calendars. */
+enum class DeviceCalendarStatus {
+    /** Not read yet in this process. */
+    UNKNOWN,
+
+    /** READ_CALENDAR not granted. */
+    NO_PERMISSION,
+
+    /** Permission granted, but no visible calendar exists
+     *  (no account, or nothing synced / selected visible). */
+    NO_CALENDAR,
+
+    OK,
+    FAILED,
+}
+
+/**
+ * Merges event lists from the selected sources, dropping exact
+ * duplicates (same start/end/all-day/summary) so an event present
+ * in both an ICS feed and the synced device calendar shows once.
+ * Sorted by start, then summary.
+ */
+fun mergeCalendarEvents(lists: List<List<CalEvent>>): List<CalEvent> =
+    lists.flatten()
+        .distinctBy {
+            listOf(
+                it.startMs.toString(),
+                it.endMs.toString(),
+                it.allDay.toString(),
+                it.summary.trim().replace(Regex("\\s+"), " "),
+            ).joinToString("|")
+        }
+        .sortedWith(compareBy({ it.startMs }, { it.summary }))
 
 private val ICS_UTC_FMT: DateTimeFormatter =
     DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneId.of("UTC"))
@@ -250,8 +296,8 @@ fun bucketizeCalendarEvents(
         it !in todaySet && it.endMs > todayEndMs && it.startMs < tomorrowEndMs
     }
     val groups = ArrayList<CalDayGroup>()
-    if (todayEvents.isNotEmpty()) groups += CalDayGroup("今日", today, todayEvents)
-    if (tomorrowEvents.isNotEmpty()) groups += CalDayGroup("明日", tomorrow, tomorrowEvents)
+    if (todayEvents.isNotEmpty()) groups += CalDayGroup(L10n.t("今日", "Today"), today, todayEvents)
+    if (tomorrowEvents.isNotEmpty()) groups += CalDayGroup(L10n.t("明日", "Tomorrow"), tomorrow, tomorrowEvents)
     return groups
 }
 
@@ -264,7 +310,7 @@ fun bucketizeCalendarEvents(
  * reads "前日〜" plus its end.
  */
 fun calendarTimeLabel(event: CalEvent, dayStartMs: Long, zone: ZoneId): String {
-    if (event.allDay) return "終日"
+    if (event.allDay) return L10n.t("終日", "All day")
     val start = Instant.ofEpochMilli(event.startMs).atZone(zone)
     val end = Instant.ofEpochMilli(event.endMs).atZone(zone)
     val endAtMidnight = end.toLocalTime() == LocalTime.MIDNIGHT && event.endMs > event.startMs
@@ -280,11 +326,11 @@ fun calendarTimeLabel(event: CalEvent, dayStartMs: Long, zone: ZoneId): String {
     val dayDate = Instant.ofEpochMilli(dayStartMs).atZone(zone).toLocalDate()
     val endLabel = when {
         endDate == dayDate -> endTime
-        endDate == dayDate.plusDays(1) -> "翌" + endTime
+        endDate == dayDate.plusDays(1) -> L10n.t("翌", "next ") + endTime
         else -> "%d/%d %s".format(endDate.monthValue, endDate.dayOfMonth, endTime)
     }
     return if (event.startMs < dayStartMs) {
-        "前日〜" + endLabel
+        L10n.t("前日〜", "from prev. day to ") + endLabel
     } else {
         "%d:%02d".format(start.hour, start.minute) + "–" + endLabel
     }
@@ -322,6 +368,10 @@ sealed interface CalendarCardDisplay {
     /** The frame with a single 取得失敗 row. */
     data object FetchFailed : CalendarCardDisplay
 
+    /** The frame with a single explanatory row (e.g. the device
+     *  calendar permission is missing). */
+    data class Message(val text: String) : CalendarCardDisplay
+
     /** The frame with the selected day's tab content. */
     data class Events(
         val groups: List<CalDayGroup>,
@@ -338,10 +388,16 @@ fun calendarCardDisplay(
     status: CalendarFetchStatus,
     groups: List<CalDayGroup>,
     today: LocalDate,
+    message: String? = null,
 ): CalendarCardDisplay = when (status) {
     CalendarFetchStatus.NOT_CONFIGURED, CalendarFetchStatus.PENDING ->
         CalendarCardDisplay.Hidden
-    CalendarFetchStatus.FAILED -> CalendarCardDisplay.FetchFailed
+    CalendarFetchStatus.FAILED ->
+        if (message.isNullOrBlank()) {
+            CalendarCardDisplay.FetchFailed
+        } else {
+            CalendarCardDisplay.Message(message)
+        }
     CalendarFetchStatus.OK -> CalendarCardDisplay.Events(groups = groups)
 }
 
@@ -366,7 +422,7 @@ fun calendarTabDisplay(
         CalendarTabDisplay.Events(group)
     } else {
         CalendarTabDisplay.Empty(
-            if (selected == today) "今日の予定無し" else "明日の予定無し",
+            if (selected == today) L10n.t("今日の予定無し", "Nothing today") else L10n.t("明日の予定無し", "Nothing tomorrow"),
         )
     }
 }

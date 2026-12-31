@@ -33,18 +33,34 @@ data class AnniversarySnapshot(
 )
 
 object AnniversaryUrls {
-    /** MediaWiki API URL for a date's article wikitext. */
-    fun apiUrl(date: LocalDate): String =
-        "https://ja.wikipedia.org/w/api.php?action=parse&page=" +
-            URLEncoder.encode(anniversaryPageTitle(date), "UTF-8") +
+    /** MediaWiki API URL for a date's article wikitext.
+     *  layout36: [english] reads the English Wikipedia date
+     *  article ("December 31") instead of the Japanese one. */
+    fun apiUrl(date: LocalDate, english: Boolean = false): String =
+        (if (english) "https://en.wikipedia.org" else "https://ja.wikipedia.org") +
+            "/w/api.php?action=parse&page=" +
+            URLEncoder.encode(anniversaryPageTitle(date, english), "UTF-8") +
             "&prop=wikitext&format=json&formatversion=2"
 }
 
-/** Wikipedia date-article title for [date], e.g. "12月25日". */
-fun anniversaryPageTitle(date: LocalDate): String =
-    "${date.monthValue}月${date.dayOfMonth}日"
+private val EN_MONTHS = listOf(
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+
+/** Wikipedia date-article title for [date], e.g. "12月25日"
+ *  (or "December 25" in English). */
+fun anniversaryPageTitle(date: LocalDate, english: Boolean = false): String =
+    if (english) {
+        "${EN_MONTHS[date.monthValue - 1]} ${date.dayOfMonth}"
+    } else {
+        "${date.monthValue}月${date.dayOfMonth}日"
+    }
 
 private const val ANNIVERSARY_SECTION = "記念日・年中行事"
+
+/** The English date articles' equivalent section. */
+private const val ANNIVERSARY_SECTION_EN = "Holidays and observances"
 
 /** Upper bound on items kept from one article (sanity cap; the
  *  display pages through them a few lines at a time). */
@@ -56,9 +72,9 @@ private const val MAX_ANNIVERSARY_ITEMS = 40
  * malformed body, like the other board parsers; the caller
  * treats that as a fetch failure.
  */
-fun parseAnniversaryApiBody(body: String): List<String> {
+fun parseAnniversaryApiBody(body: String, english: Boolean = false): List<String> {
     val wikitext = JSONObject(body).getJSONObject("parse").getString("wikitext")
-    return extractAnniversaryItems(wikitext)
+    return extractAnniversaryItems(wikitext, english)
 }
 
 /**
@@ -67,12 +83,12 @@ fun parseAnniversaryApiBody(body: String): List<String> {
  * detail lines and are skipped), each cleaned of markup.
  * Returns an empty list when the section is absent.
  */
-fun extractAnniversaryItems(wikitext: String): List<String> {
+fun extractAnniversaryItems(wikitext: String, english: Boolean = false): List<String> {
     val lines = wikitext.lines()
     val start = lines.indexOfFirst { line ->
         val t = line.trim()
         t.startsWith("==") && !t.startsWith("===") &&
-            t.trim('=', ' ').trim() == ANNIVERSARY_SECTION
+            t.trim('=', ' ').trim() == if (english) ANNIVERSARY_SECTION_EN else ANNIVERSARY_SECTION
     }
     if (start < 0) return emptyList()
     val out = ArrayList<String>()
@@ -91,6 +107,17 @@ fun extractAnniversaryItems(wikitext: String): List<String> {
         if (cleaned.isEmpty()) continue
         out += cleaned
         if (out.size >= MAX_ANNIVERSARY_ITEMS) break
+    }
+    if (out.isEmpty() && english) {
+        for (i in start + 1 until lines.size) {
+            val t = lines[i].trim()
+            if (t.startsWith("==") && !t.startsWith("===")) break
+            if (!t.startsWith("**") || t.startsWith("***")) continue
+            val cleaned = cleanAnniversaryLine(t.substring(2).trim())
+            if (cleaned.isEmpty()) continue
+            out += cleaned
+            if (out.size >= MAX_ANNIVERSARY_ITEMS) break
+        }
     }
     return out
 }
