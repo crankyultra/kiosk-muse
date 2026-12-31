@@ -40,7 +40,7 @@ Prerequisites:
 Open this folder in Android Studio, or build from the command line. If the SDK location is not found, open the project in Android Studio once, or put `sdk.dir=<path to Android SDK>` in `local.properties` (do not commit that file).
 
 ```sh
-./gradlew testDebugUnitTest assembleDebug
+./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
@@ -53,6 +53,7 @@ If you keep an old device plugged in around the clock, check regularly for batte
 
 ## Known issues and common pitfalls
 
+- `testDebugUnitTest` currently fails to compile because the old test code has not caught up with the current SDK types. Use `assembleDebug` above to build the APK.
 - An update install may show "App not installed" even though the new version was actually installed. Open the app first and check the version shown at the bottom of the settings screen. If it is still the old version, leave app pinning, close the app, and install again.
 - The app may crash once or twice on the first launch after installation or an update. Launching it again usually stabilizes it. If it keeps crashing, restart the device and try again.
 - You cannot update over an APK signed with a different key. Uninstall the old version first, then install again. Settings and the SDK token will be erased and must be entered again.

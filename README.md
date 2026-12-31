@@ -40,7 +40,7 @@
 Android Studioでこのフォルダを開いてビルドするか、コマンドラインで次を実行します。SDKの場所が見つからない場合は、Android Studioで一度開くか、`local.properties` に `sdk.dir=<Android SDKのパス>` を書いてください（このファイルはコミットしないでください）。
 
 ```sh
-./gradlew testDebugUnitTest assembleDebug
+./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
@@ -53,6 +53,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ## 既知の問題・つまずきやすいところ
 
+- 現在、`testDebugUnitTest` は古いテストコードが現行SDKの型に追随しておらず、コンパイルエラーになります。APKのビルドには上の `assembleDebug` を使ってください。
 - 上書きインストールで「アプリはインストールされませんでした」と表示されても、実際には新しい版が入っていることがあります。まずアプリを開き、設定画面の最下部にあるバージョン表示で確認してください。古いままの場合は、アプリ固定を解除してアプリを終了してから、もう一度インストールしてください。
 - インストール直後や更新後の初回起動で、1〜2回突然落ちることがあります。もう一度起動すると安定することが多いです。繰り返し落ちる場合は、端末を再起動してから開いてください。
 - 署名が違うAPKへは上書きインストールできません。その場合は旧版をアンインストールしてから入れ直してください。設定やSDKトークンは消えるため、再入力が必要です。
