@@ -65,16 +65,18 @@ If you keep an old device plugged in around the clock, check regularly for batte
 ## Known issues and common pitfalls
 
 - `testDebugUnitTest` currently fails to compile because the old test code has not caught up with the current SDK types. Use `assembleDebug` above to build the APK.
-- An update install may show "App not installed" even though the new version was actually installed. Open the app first and check the version shown at the bottom of the settings screen. If it is still the old version, leave app pinning, close the app, and install again.
+- An update install may show "App not installed" even though the new version was actually installed. Open the app first and check the version shown at the bottom of the settings screen. If it is still the old version, quit the app with "Quit app" at the bottom of the settings screen, then install again.
 - The app may crash once or twice on the first launch after installation or an update. Launching it again usually stabilizes it. If it keeps crashing, restart the device and try again.
 - You cannot update over an APK signed with a different key. Uninstall the old version first, then install again. Settings and the SDK token will be erased and must be entered again.
 
-## Leaving app pinning (kiosk mode)
+## Always full screen (app pinning)
 
-Android app/screen pinning makes the phone feel like a dedicated terminal. To leave it, depending on the device:
+"Always full screen" is on by default. In landscape, the app may automatically enter Android app pinning when it starts. It does not pin in portrait.
+
+To turn it off, disable "Always full screen" in the in-app settings. To stop the app itself, for example before an update, use "Quit app" at the bottom of the settings screen.
+
+If you cannot open the settings or otherwise get stuck in pinning, you can also usually leave it as follows, depending on the device:
 
 - Gesture navigation: swipe up from the bottom and hold
 - Button navigation: hold Back and Recents (□) together
 - If that fails, look for the app/screen pinning entry near Security in Settings
-
-Try unpinning once before you rely on it.
