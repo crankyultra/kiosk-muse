@@ -28,7 +28,18 @@ On devices with a different resolution or aspect ratio, the layout may shift sli
 
 ## Build and setup
 
-No prebuilt APK is distributed. The following are the requirements for building it on your own computer.
+No prebuilt APK is distributed, but you do not have to build it on a local computer. There are two ways:
+
+### Option 1: Build with GitHub Actions (no JDK or Android SDK install needed)
+
+1. Fork this repository to your own GitHub account
+2. Open the **Actions** tab in your fork, select **Build debug APK**, and click **Run workflow**
+3. Open the completed run and download `kiosk-muse-debug-apk` from **Artifacts** to get the APK
+4. Install the APK on the device (for example, `adb install -r app-debug.apk`)
+
+An APK built by GitHub Actions may have a different signing key from one built locally. In that case it cannot update over the old version, and you may need to uninstall the old version first.
+
+### Option 2: Build on your own computer
 
 Prerequisites:
 

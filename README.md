@@ -28,7 +28,18 @@
 
 ## ビルドとセットアップ
 
-完成APKは配布していません。以下は、自分のPCでビルドする場合の条件です。
+完成APKは配布していませんが、ビルドはローカルPCでなくてもできます。次の2つの方法があります。
+
+### 方法1：GitHub Actionsでビルドする（JDKやAndroid SDKのインストール不要）
+
+1. このリポジトリを自分のGitHubアカウントへフォークする
+2. フォーク先の **Actions** タブを開き、**Build debug APK** を選んで **Run workflow** を押す
+3. 完了した実行を開き、**Artifacts** の `kiosk-muse-debug-apk` をダウンロードしてAPKを取り出す
+4. APKを端末へ入れる（`adb install -r app-debug.apk` など）
+
+GitHub Actionsで作ったAPKは、ローカルで作ったAPKと署名が違う場合があります。その場合は上書きできず、旧版のアンインストールが必要になることがあります。
+
+### 方法2：自分のPCでビルドする
 
 前提条件：
 
