@@ -6,6 +6,12 @@ Kiosk Muse turns a spare Android phone into a Muse standby terminal you can leav
 
 It is based on [echo-muse by nuitsjp](https://github.com/nuitsjp/echo-muse) and [Kurenai-Taka's fork](https://github.com/Kurenai-Taka/echo-muse), which added a portrait layout and more, adjusted here for a phone that stays plugged in and in place. Thanks to the original authors. Licensed under the original MIT license.
 
+## Screenshots
+
+| Portrait standby | Landscape standby | Settings |
+| --- | --- | --- |
+| <img src="images/kiosk-portrait-standby.png" alt="Portrait standby screen" width="260"> | <img src="images/kiosk-landscape-standby.png" alt="Landscape standby screen" width="420"> | <img src="images/kiosk-settings.png" alt="Settings screen" width="260"> |
+
 ## Features
 
 - Portrait and landscape standby screens with clock, weather, weekly forecast, schedule, and "on this day" anniversaries

@@ -6,6 +6,12 @@
 
 [nuitsjpさんの echo-muse](https://github.com/nuitsjp/echo-muse) と、縦画面レイアウトなどを追加した [Kurenai-Takaさんのフォーク](https://github.com/Kurenai-Taka/echo-muse) を土台に、スマホを置きっぱなしで使う形に寄せて調整しました。元の作者の方々に感謝します。ライセンスは元のMITライセンスに従います。
 
+## スクリーンショット
+
+| 縦画面の待受 | 横画面の待受 | 設定画面 |
+| --- | --- | --- |
+| <img src="images/kiosk-portrait-standby.png" alt="縦画面の待受" width="260"> | <img src="images/kiosk-landscape-standby.png" alt="横画面の待受" width="420"> | <img src="images/kiosk-settings.png" alt="設定画面" width="260"> |
+
 ## できること
 
 - 縦・横どちらの待受でも、時計・天気・週間予報・予定・「今日は何の日」を表示
