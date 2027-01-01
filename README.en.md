@@ -54,6 +54,20 @@ Prerequisites: JDK 17 and the Android SDK (Platform 35, Build-Tools). Device: An
 2. **Local PC** — open in Android Studio, or `./gradlew assembleDebug`; APK at `app/build/outputs/apk/debug/app-debug.apk`
 3. **Your Muse's VM** — ask your Muse to build it; with JDK 17 and the Android SDK set up, it can hand you the APK
 
+### Downloading the APK from Actions (no build needed)
+
+You can download a ready-made APK and try it right away. The steps are the same on a phone browser.
+
+1. Log in to GitHub (downloads require a login)
+2. Open the **Actions** tab at the top of this repository
+3. Tap/click the newest **"Build debug APK"** run at the top of the list, the one with a green check (not "Slack Notify" — that one is just a notification and contains no APK)
+4. Scroll down the page you opened to the **Artifacts** section
+5. Download **`kiosk-muse-debug-apk`** from there
+6. Unzip the downloaded file; the APK is inside
+7. Install that APK on your Android device (allow "install from unknown sources" if asked)
+
+Artifacts expire after a while, so if you cannot find one, open the newest green-check run. If there is still none, asking your Muse to build it is the surest way.
+
 ## Known issues
 
 - Unit tests do not compile against the current SDK types yet (`assembleDebug` succeeds)
