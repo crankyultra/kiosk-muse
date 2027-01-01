@@ -18,7 +18,7 @@ Built on [nuitsjp's echo-muse](https://github.com/nuitsjp/echo-muse) and [Kurena
 
 - Portrait and landscape standby that fits one screen: clock, weather, weekly forecast, next 2 hours, schedule, "on this day", sticky note
 - Free widget layout: double-tap for the layout panel, drag to move, size 50-200%, background colour and opacity, per-widget on/off. Portrait reorders by dragging
-- Row counts for schedule / on-this-day / sticky notes. Sticky notes hold multiple items, each deletable on its own (just ask in your main chat: "write ○○ on the sticky note", "delete ○○ from the sticky notes"). Text colour is adjustable, with smooth auto-scroll when there are many
+- Row counts for schedule / on-this-day / sticky notes. Sticky notes hold multiple items, each deletable on its own (just ask in your main chat: "write ○○ on the sticky note", "delete ○○ from the sticky notes"). Notes survive app restarts. Text colour is adjustable, with smooth looping auto-scroll when there are many
 - News ticker, stock ticker, and three stock chart windows (all off by default). Symbols are comma-separated and editable; each chart picks its timeframe (1h to monthly) and line / Japanese candlesticks (red up, blue down)
 - Categorised settings (Manual / Settings / Call / Standby / Stocks / Camera & Security), language switch first
 - A built-in manual in settings with a linked table of contents in large text: how to talk to it, rearranging, asking for sticky notes, security settings, echo guard, and more
@@ -31,6 +31,11 @@ Built on [nuitsjp's echo-muse](https://github.com/nuitsjp/echo-muse) and [Kurena
 - Wallpaper slideshow, Japanese/English UI
 
 Security mode sends detected images to your main chat. Check what it can see and where it sends before enabling.
+
+## Versions
+
+- The first release (layout37) had fewer features but was comparatively well-behaved and stable. Pick it if you prefer simple.
+- The latest version is packed with features, so bugs may remain. Please let us know if you find one.
 
 ## First setup
 

@@ -787,6 +787,8 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
     private const val KEY_SILENCE_TIMEOUT_SEC = "silence_timeout_sec"
     private const val KEY_MIC_VOICE_THRESHOLD = "mic_voice_threshold"
     private const val KEY_ECHO_GUARD_ENABLED = "echo_guard_enabled"
+    private const val KEY_PINNED_NOTICE = "pinned_notice"
+    private const val KEY_PINNED_NOTICE_OWNER = "pinned_notice_owner"
     const val MIC_VOICE_THRESHOLD_MIN = 50
     const val MIC_VOICE_THRESHOLD_MAX = 2000
     private const val KEY_COUNTDOWN_FRAME_LEAD_SEC = "countdown_frame_lead_sec"
@@ -849,6 +851,23 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
 
     private fun prefs() = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    // layout85: sticky notes survive process restarts. The
+    // owner key is stored alongside so notes from a previous
+    // pairing are never restored for a different owner.
+    private fun persistPinnedNotice(notice: String, ownerKey: String) {
+        prefs()?.edit()
+            ?.putString(KEY_PINNED_NOTICE, notice)
+            ?.putString(KEY_PINNED_NOTICE_OWNER, ownerKey)
+            ?.apply()
+    }
+
+    private fun clearPersistedPinnedNotice() {
+        prefs()?.edit()
+            ?.remove(KEY_PINNED_NOTICE)
+            ?.remove(KEY_PINNED_NOTICE_OWNER)
+            ?.apply()
+    }
+
     private fun loadPersistedPrefs() {
         val p = prefs() ?: return
         val limit = p.getInt(KEY_SESSION_LIMIT_SEC, 300)
@@ -878,6 +897,15 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
         val camera = p.getBoolean(KEY_CAMERA_ENABLED, false)
         val photoReplySpeech = p.getBoolean(KEY_PHOTO_REPLY_SPEECH_ENABLED, true)
         val echoGuard = p.getBoolean(KEY_ECHO_GUARD_ENABLED, false)
+        val currentOwner = store?.loadPairing()?.pairingId ?: ""
+        val savedNotice = if (currentOwner.isNotEmpty() &&
+            p.getString(KEY_PINNED_NOTICE_OWNER, "") == currentOwner
+        ) {
+            p.getString(KEY_PINNED_NOTICE, "") ?: ""
+        } else {
+            if (p.contains(KEY_PINNED_NOTICE)) clearPersistedPinnedNotice()
+            ""
+        }
         val englishUi = p.getBoolean(KEY_ENGLISH_UI, false)
         L10n.english = englishUi
         val photoQuality = PhotoQuality.parse(
@@ -955,7 +983,7 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
             CalendarFetchStatus.NOT_CONFIGURED
         }
         _state.update {
-            it.copy(sessionLimitSec = limit, silenceTimeoutSec = silenceTimeout, micVoiceThreshold = micThreshold, countdownFrameLeadSec = frameLead, countdownFrameWidthDp = frameWidth, countdownFrameColor = frameColor, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog, boardEnabled = board, nightScheduleEnabled = nightSchedule, nightStartMin = nightStart, nightEndMin = nightEnd, cameraEnabled = camera, photoReplySpeechEnabled = photoReplySpeech, echoGuardEnabled = echoGuard, englishUi = englishUi, photoQuality = photoQuality, burstPhotoQuality = burstPhotoQuality,
+            it.copy(sessionLimitSec = limit, silenceTimeoutSec = silenceTimeout, micVoiceThreshold = micThreshold, countdownFrameLeadSec = frameLead, countdownFrameWidthDp = frameWidth, countdownFrameColor = frameColor, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog, boardEnabled = board, nightScheduleEnabled = nightSchedule, nightStartMin = nightStart, nightEndMin = nightEnd, cameraEnabled = camera, photoReplySpeechEnabled = photoReplySpeech, echoGuardEnabled = echoGuard, englishUi = englishUi, pinnedNotice = if (it.pinnedNotice.isEmpty()) savedNotice else it.pinnedNotice, photoQuality = photoQuality, burstPhotoQuality = burstPhotoQuality,
                 remotePhotoQuality = remotePhotoQuality, remoteBurstCount = remoteBurstCount,
                 remoteBurstIntervalTenths = remoteBurstInterval, burstCount = burstCount,
                 burstIntervalTenths = burstInterval, securityStartDelayMin = securityDelay,
@@ -6543,6 +6571,9 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
             AvatarAssets()
         }
         val name = resolvedMuseName?.takeIf { it.isNotBlank() } ?: "Muse"
+        if (_state.value.pairedOwnerKey.isNotEmpty() && _state.value.pairedOwnerKey != ownerKey) {
+            clearPersistedPinnedNotice()
+        }
         _state.update { prev ->
             if (activeControlLink.get() !== link || !session.isReadyAndOpen || (st != null && !st.matchesPairing(ownerKey))) {
                 prev
@@ -7144,6 +7175,7 @@ Android smartphone running Kiosk Muse as a standby voice terminal.
                 if (!accepted) {
                     throw CommandFailure("unpaired", "unpaired")
                 } else {
+                    persistPinnedNotice(resultNotice, ownerKey ?: _state.value.pairedOwnerKey)
                     JSONObject()
                         .put("pinned", resultNotice)
                         .put("count", resultCount)

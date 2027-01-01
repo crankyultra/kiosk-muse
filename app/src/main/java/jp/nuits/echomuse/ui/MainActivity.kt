@@ -621,6 +621,7 @@ class MainActivity : Activity() {
     private var portraitSelectedId: String? = null
     private var stickyWidget: View? = null
     private var pinnedEmpty = true
+    private var stickyScrollRestart = false
     private fun annivRows(): Int =
         uiPrefs().getInt("anniv_rows", 3).coerceIn(1, 8)
     private fun showWidget(id: String): Boolean =
@@ -6888,8 +6889,8 @@ class MainActivity : Activity() {
                 "Under Standby settings you can show or hide each widget: clock, weather, weekly forecast, next 2 hours, anniversary, schedule, sticky note, tap-to-talk and more.\n- Anniversary, schedule and sticky note rows can be 1-8; overflow scrolls smoothly on its own.\n- After changing rows, rotate the screen or restart once to apply.",
             ),
             L10n.t("付箋（メモ）", "Sticky note") to L10n.t(
-                "付箋は複数件貼れます。頼むたびに1件ずつ増えて、多いときはスクロールします（最大20件）。\n・メインのチャットで自分のMuseに「付箋に○○って書いて」「メモ帳に○○」と頼むと、この端末の付箋に追加されます。\n・1件だけ消したいときは「付箋の○○を消して」と頼んでください。全部消すときは「付箋を全部消して」です。\n・行数と文字色（ピンク・白・黄・水色・緑）は設定の「待受」で変えられます。",
-                "Sticky notes hold multiple items; each request adds one and overflow scrolls (max 20).\n- In your main chat, ask your Muse \"write XX on the sticky note\" and it is added here.\n- Ask \"remove XX from the sticky notes\" for one item, or clear all to remove everything.\n- Rows and text colour (pink/white/yellow/cyan/green) are under Standby settings.",
+                "付箋は複数件貼れます。頼むたびに1件ずつ増えて、多いときはスクロールします（最大20件）。\n・メインのチャットで自分のMuseに「付箋に○○って書いて」「メモ帳に○○」と頼むと、この端末の付箋に追加されます。\n・1件だけ消したいときは「付箋の○○を消して」と頼んでください。全部消すときは「付箋を全部消して」です。\n・行数と文字色（ピンク・白・黄・水色・緑）は設定の「待受」で変えられます。\n・アプリを終了しても付箋は残ります。再起動してもそのまま表示されます。",
+                "Sticky notes hold multiple items; each request adds one and overflow scrolls (max 20).\n- In your main chat, ask your Muse \"write XX on the sticky note\" and it is added here.\n- Ask \"remove XX from the sticky notes\" for one item, or clear all to remove everything.\n- Rows and text colour (pink/white/yellow/cyan/green) are under Standby settings.\n- Sticky notes survive closing the app; they are still there after a restart.",
             ),
             L10n.t("ニュース・株価・チャート", "News, stocks & charts") to L10n.t(
                 "ニュース帯・株価帯・株価チャート3窓は、最初はオフです。設定の「待受」と「株価」でオンにできます。\n・株価の銘柄はカンマ区切りで編集できます。日本株は「7203.T」のように .T を付けてください。\n・チャートは窓ごとに銘柄・足（1時間／4時間／日足／週足／月足）・ライン／ローソク（日本式：上がると赤、下がると青）を選べます。\n・株価は無料データなので、少し遅れて表示されることがあります。",
@@ -8346,12 +8347,16 @@ class MainActivity : Activity() {
         }
         pinnedEmpty = st.pinnedNotice.isEmpty() && st.linkConnected
         applyShowPrefs()
-        pinnedNoticeView.text = st.pinnedNotice.ifEmpty {
+        val pinnedText = st.pinnedNotice.ifEmpty {
             if (!st.linkConnected) {
                 st.linkStatusText
             } else {
                 L10n.t("付箋はここに出ます", "Sticky notes show here")
             }
+        }
+        if (pinnedNoticeView.text.toString() != pinnedText) {
+            pinnedNoticeView.text = pinnedText
+            stickyScrollRestart = true
         }
         if (::destLabelView.isInitialized) {
             val destText = L10n.t("宛先：", "To: ") + st.destLabel
@@ -8657,14 +8662,54 @@ class MainActivity : Activity() {
 
     private fun startStickyAutoScroll(scroll: ScrollView) {
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        // phase: 0 = scrolling, 1 = dwelling at the bottom,
+        // 2 = dwelling at the top before scrolling again.
+        // (scrollTo clamps to maxY, so the old "maxY + 40"
+        // overshoot test could never fire and the scroll
+        // stuck at the bottom forever.)
+        var phase = 2
+        var dwell = 40
         val step = object : Runnable {
             override fun run() {
                 if (!scroll.isAttachedToWindow) return
+                if (stickyScrollRestart) {
+                    stickyScrollRestart = false
+                    scroll.scrollTo(0, 0)
+                    phase = 2
+                    dwell = 0
+                }
                 val child = scroll.getChildAt(0)
                 val maxY = (child?.height ?: 0) - scroll.height
                 if (maxY > 0) {
-                    val next = scroll.scrollY + 1
-                    scroll.scrollTo(0, if (next > maxY + 40) 0 else next)
+                    when (phase) {
+                        0 -> {
+                            if (scroll.scrollY >= maxY) {
+                                phase = 1
+                                dwell = 0
+                            } else {
+                                scroll.scrollTo(0, scroll.scrollY + 1)
+                            }
+                        }
+                        1 -> {
+                            dwell++
+                            if (dwell >= 40) {
+                                scroll.scrollTo(0, 0)
+                                phase = 2
+                                dwell = 0
+                            }
+                        }
+                        else -> {
+                            dwell++
+                            if (dwell >= 40) {
+                                phase = 0
+                                dwell = 0
+                            }
+                        }
+                    }
+                } else if (scroll.scrollY != 0) {
+                    scroll.scrollTo(0, 0)
+                    phase = 2
+                    dwell = 0
                 }
                 handler.postDelayed(this, 50)
             }
