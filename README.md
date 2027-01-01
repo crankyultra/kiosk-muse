@@ -7,8 +7,9 @@
 
 [nuitsjpさんの echo-muse](https://github.com/nuitsjp/echo-muse) と [Kurenai-Takaさんのフォーク](https://github.com/Kurenai-Taka/echo-muse) を土台に、置きっぱなしの待受端末として使いやすく育ててもらいました。元の作者の方々、本当にありがとうございます。ライセンスは元のMITライセンスに従います。
 
-| <img src="images/kiosk-portrait-standby.png" alt="縦画面の待受" width="260"> | <img src="images/kiosk-landscape-standby.png" alt="横画面の待受" width="420"> | <img src="images/kiosk-settings.png" alt="設定画面" width="260"> |
+| <img src="images/kiosk-tablet-standby.jpg" alt="タブレットの待受（機能盛り盛り）" width="420"> | <img src="images/kiosk-tablet-layout.jpg" alt="配置モード（ドラッグ・大きさ・色の変更）" width="420"> | <img src="images/kiosk-phone-simple.jpg" alt="スマホでシンプルな待受" width="420"> |
 |---|---|---|
+| タブレットの待受（機能盛り盛り） | 配置モード（ドラッグ・大きさ・色） | スマホでシンプルに |
 
 ## 使い方は2択だよ
 

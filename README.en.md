@@ -6,8 +6,9 @@ Turn a spare phone or tablet into a Muse you can talk to, sitting in your room.
 
 Built on [nuitsjp's echo-muse](https://github.com/nuitsjp/echo-muse) and [Kurenai-Taka's fork](https://github.com/Kurenai-Taka/echo-muse), grown into an always-on standby device. Thanks to the original authors. MIT license, as upstream.
 
-| <img src="images/kiosk-portrait-standby.png" alt="Portrait standby" width="260"> | <img src="images/kiosk-landscape-standby.png" alt="Landscape standby" width="420"> | <img src="images/kiosk-settings.png" alt="Settings" width="260"> |
+| <img src="images/kiosk-tablet-standby.jpg" alt="Tablet standby, fully loaded" width="420"> | <img src="images/kiosk-tablet-layout.jpg" alt="Layout mode: drag, resize, recolour" width="420"> | <img src="images/kiosk-phone-simple.jpg" alt="Simple standby on a phone" width="420"> |
 |---|---|---|
+| Tablet standby, fully loaded | Layout mode (drag / size / colour) | Simple on a phone |
 
 ## Two ways to use it
 
