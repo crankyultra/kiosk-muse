@@ -629,6 +629,7 @@ class MainActivity : Activity() {
     private fun calRows(): Int =
         uiPrefs().getInt("cal_rows", 3).coerceIn(1, 8)
     private var landscapeEditBar: View? = null
+    private var landscapeEditBarMoved = false
     private var landscapeDragView: View? = null
     private var pendingLandscapeView: View? = null
     private var landscapeDownX = 0f
@@ -2848,9 +2849,11 @@ class MainActivity : Activity() {
             landscapeDragStartTx + (fingerX - landscapeDownX),
             landscapeDragStartTy + (fingerY - landscapeDownY),
         )
-        val (tx, ty) = snapLandscapeOffset(view, rawTx, rawTy)
-        view.translationX = tx
-        view.translationY = ty
+        // layout86: free placement for every widget (owner
+        // request); the old edge snap made some widgets stick
+        // and others not, which felt inconsistent.
+        view.translationX = rawTx
+        view.translationY = rawTy
     }
 
     /** Light snap while dragging: within [SNAP] design px of a
@@ -3165,7 +3168,7 @@ class MainActivity : Activity() {
                 // press). Content is centered, so the bar's
                 // designed bottom (464) + offsetY lands on the
                 // strip; lift by the strip height (36) + gap.
-                editBarRef?.translationY = landscapeOffsetY - 44f
+                if (!landscapeEditBarMoved) editBarRef?.translationY = landscapeOffsetY - 44f
                 // Info band (and its edit-mode placeholder)
                 // span the real bottom edge.
                 for (band in listOfNotNull(infoBandRef, alertPlaceholderRef)) {
@@ -3727,8 +3730,12 @@ class MainActivity : Activity() {
                             true
                         }
                         MotionEvent.ACTION_MOVE -> {
-                            val scale =
-                                resources.displayMetrics.widthPixels / 960f
+                            landscapeEditBarMoved = true
+                            val dm = resources.displayMetrics
+                            val scale = minOf(
+                                dm.widthPixels / 960f,
+                                dm.heightPixels / 480f,
+                            )
                             editBar.translationX =
                                 startTx + (ev.rawX - downX) / scale
                             editBar.translationY =
@@ -8719,16 +8726,27 @@ class MainActivity : Activity() {
 
     private fun applyShowPrefs() {
         portraitStack?.let { stack -> stack.post { fitPortraitStack(stack) } }
-        val map = mutableMapOf<String, View>()
-        map.putAll(landscapeWidgets)
-        map.putAll(portraitWidgets)
-        if (::precipPanel.isInitialized) map["precip"] = precipPanel
-        if (::pinnedNoticeView.isInitialized) {
-            map["sticky"] = stickyWidget ?: pinnedNoticeView
-        }
-        for ((id, view) in map) {
+        // layout86: landscape and portrait keep separate view
+        // instances per id; merging into one map let portrait
+        // views overwrite landscape ones, so hiding news/stock/
+        // charts never reached the landscape copies. Apply to
+        // both lists, and set ticker/chart visibility both ways
+        // (they are created VISIBLE regardless of the pref).
+        val all = landscapeWidgets + portraitWidgets +
+            listOfNotNull(
+                if (::precipPanel.isInitialized) "precip" to precipPanel else null,
+                if (::pinnedNoticeView.isInitialized) {
+                    "sticky" to (stickyWidget ?: pinnedNoticeView)
+                } else null,
+            )
+        for ((id, view) in all) {
             if (id == "avatar") continue
-            if (!showWidget(id)) view.visibility = View.GONE
+            if (id == "news" || id == "stock" || id.startsWith("chart")) {
+                view.visibility =
+                    if (showWidget(id)) View.VISIBLE else View.GONE
+            } else if (!showWidget(id)) {
+                view.visibility = View.GONE
+            }
         }
         val editing = landscapeEditMode || reorderMode
         if (showWidget("precip") && ::precipPanel.isInitialized) {
