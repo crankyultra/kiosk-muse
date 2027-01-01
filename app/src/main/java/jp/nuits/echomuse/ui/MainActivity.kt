@@ -9,6 +9,7 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.app.AlertDialog
 import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.content.IntentFilter
@@ -32,6 +33,8 @@ import android.media.MediaPlayer
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
@@ -46,6 +49,7 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.ViewOutlineProvider
+import android.view.ViewTreeObserver
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
@@ -543,26 +547,131 @@ class MainActivity : Activity() {
     private lateinit var dateTextView: TextView
     private lateinit var pinnedNoticeView: TextView
     private lateinit var standbyNightBtn: View
-    // Landscape standby only (layout21): the mic / night / gear
-    // buttons top-right start hidden; tapping an empty part of
-    // the screen toggles them, and they auto-hide after a few
-    // seconds. Portrait keeps its header buttons always visible,
-    // so these fields are only wired up in buildStandbyLayout and
-    // reset on every rebuild (rotation back to landscape starts
-    // hidden again).
-    private var landscapeIconBtns: List<View> = emptyList()
-    private var landscapeIconsShown = false
-    private val landscapeIconsAutoHide = Runnable {
-        // Never vanish mid-operation: while settings (or web
-        // setup) is open, keep waiting and re-check later.
-        if ((::settingsOverlay.isInitialized &&
+    // layout44: top menu auto-hide, both orientations. Landscape
+    // had this since layout21 (the top-right icon group; there is
+    // no brand bar there); portrait now hides its whole header
+    // bar (brand + icons) the same way. Tapping an empty part of
+    // the standby screen toggles the menu, it shows briefly on
+    // startup / return to standby, and auto-hides after 4s. The
+    // behaviour can be turned off in settings ("メニューを自動で
+    // 隠す", default on); off keeps the menu always visible.
+    // menuBarViews is rewired on every layout rebuild: the icon
+    // buttons in landscape, the single header bar in portrait.
+    private var menuBarViews: List<View> = emptyList()
+    private var menuShown = true
+    private val menuHideHandler = Handler(Looper.getMainLooper())
+    private val menuAutoHide = Runnable {
+        // Never vanish mid-operation: while settings / web setup
+        // is open, a call is up, or portrait reorder mode is
+        // active, keep waiting and re-check later. Returning to
+        // standby also re-shows the menu briefly (see
+        // pollMenuVisibility), so this only fires on a plain
+        // standby screen.
+        val busy = (::settingsOverlay.isInitialized &&
                 settingsOverlay.visibility == View.VISIBLE) ||
             (::webSetupOverlay.isInitialized &&
-                webSetupOverlay.visibility == View.VISIBLE)
+                webSetupOverlay.visibility == View.VISIBLE) ||
+            EchoMuseRuntime.state.value.effectiveStage != ScreenStage.STANDBY ||
+            reorderMode || landscapeEditMode
+        if (busy) scheduleMenuAutoHide() else setMenuShown(false)
+    }
+    private var lastStageForMenu: ScreenStage? = null
+    private var lastSettingsVisibleForMenu = false
+
+    // layout44: portrait widget reorder (long-press drag). The
+    // header and hero stay fixed at stack indices 0/1; everything
+    // below them is a reorderable widget. portraitWidgets pairs
+    // each widget view with its stable id (the saved order is a
+    // comma-separated id list in the UI preferences).
+    private var portraitStack: LinearLayout? = null
+    private var portraitWidgets: List<Pair<String, View>> = emptyList()
+    private var reorderMode = false
+    private var reorderBar: View? = null
+    private var reorderBarHeightPx = 0
+    private var portraitUnit = 1f
+    private var dragView: View? = null
+    private var dragGrabOffsetY = 0f
+    private var reorderDownX = 0f
+    private var reorderDownY = 0f
+    private var reorderLastY = 0f
+    private var pendingReorderView: View? = null
+    // layout46: landscape widget free-move (long-press drag,
+    // the landscape counterpart of the portrait reorder). Each
+    // widget keeps its designed layout position; the user's
+    // offset is a translation on top of it, so the automatic
+    // geometry (info-band lifts, anniversary wide/narrow,
+    // calendar shrink) keeps working exactly as before and the
+    // saved offset simply rides along. Offsets persist in the
+    // UI preferences as "id:x:y" pairs on the 960x480 canvas.
+    private var landscapeWidgets: List<Pair<String, View>> = emptyList()
+    // layout47: the landscape canvas grows past the 960x480
+    // design area to the real screen aspect (a 16:10 tablet
+    // gets a 960x600 canvas, a 19:9 phone ~1013x480), so the
+    // wallpaper fills the screen with no letterbox bands and
+    // widgets can be dragged to the real edges. The designed
+    // 960x480 content stays centered: landscapeOffsetX/Y is
+    // where it sits inside the grown canvas, and widget
+    // margins/translations stay in design coordinates.
+    private var landscapeCanvasW = 960f
+    private var landscapeCanvasH = 480f
+    private var landscapeOffsetX = 0f
+    private var landscapeOffsetY = 0f
+    private var landscapeEditMode = false
+    private var precipSampleShown = false
+    private var portraitSelectedId: String? = null
+    private var stickyWidget: View? = null
+    private var pinnedEmpty = true
+    private fun annivRows(): Int =
+        uiPrefs().getInt("anniv_rows", 3).coerceIn(1, 8)
+    private fun showWidget(id: String): Boolean =
+        uiPrefs().getBoolean("show_$id", id != "news" && id != "stock" && !id.startsWith("chart"))
+    private fun calRows(): Int =
+        uiPrefs().getInt("cal_rows", 3).coerceIn(1, 8)
+    private var landscapeEditBar: View? = null
+    private var landscapeDragView: View? = null
+    private var pendingLandscapeView: View? = null
+    private var landscapeDownX = 0f
+    private var landscapeDownY = 0f
+    private var landscapeLastX = 0f
+    private var landscapeLastY = 0f
+    private var landscapeDragStartTx = 0f
+    private var landscapeDragStartTy = 0f
+    private var landscapeResetting = false
+    // layout60: per-widget scale (photo-like zoom, aspect
+    // kept, inner layout untouched), edited with a slider
+    // in the edit bar for the selected widget.
+    private var landscapeSelectedId: String? = null
+    private var landscapeScaleBar: android.widget.SeekBar? = null
+    private var landscapeScaleLabel: TextView? = null
+    // layout61: per-widget background colour (ARGB), edited
+    // from the edit bar palette + opacity slider.
+    private var landscapeWidgetColors: MutableMap<String, Int> = mutableMapOf()
+    private var landscapeWidgetOriginalBg: Map<String, android.graphics.drawable.Drawable?> = emptyMap()
+    private var landscapeOpacityBar: android.widget.SeekBar? = null
+    private var lastTapMs = 0L
+    private var lastTapView: View? = null
+    private val landscapeLongPress = Runnable {
+        val view = pendingLandscapeView
+        if (view != null && view.visibility == View.VISIBLE &&
+            !landscapeEditMode && !portraitMode
         ) {
-            scheduleLandscapeIconsAutoHide()
-        } else {
-            setLandscapeIconsShown(false)
+            view.performHapticFeedback(
+                android.view.HapticFeedbackConstants.LONG_PRESS,
+            )
+            enterLandscapeEditMode()
+            startLandscapeDrag(view, landscapeLastX, landscapeLastY)
+        }
+    }
+    private val reorderLongPress = Runnable {
+        val view = pendingReorderView
+        if (view != null && view.visibility == View.VISIBLE &&
+            view.parent == portraitStack && !reorderMode
+        ) {
+            view.performHapticFeedback(
+                android.view.HapticFeedbackConstants.LONG_PRESS,
+            )
+            enterReorderMode()
+            startWidgetDrag(view, reorderLastY)
         }
     }
     // Portrait only: the ImageView inside the night button, swapped
@@ -595,6 +704,11 @@ class MainActivity : Activity() {
     private lateinit var cameraPreviewView: TextureView
     private lateinit var cameraBanner: TextView
     private lateinit var standbyPrimaryCard: FrameLayout
+    // layout45: what the "tap to talk" pill does (start call /
+    // re-pair / reconnect by state). The avatar disc itself no
+    // longer starts a call in the normal state -- only the pill
+    // does -- so the pill cannot route through the card's click.
+    private var standbyPrimaryAction: () -> Unit = {}
     private lateinit var standbyAvatarImage: ImageView
     private lateinit var standbyAvatarVideo: TextureView
     private lateinit var standbyPrimaryTitle: TextView
@@ -609,15 +723,19 @@ class MainActivity : Activity() {
     private lateinit var weeklyPanel: FrameLayout
     private lateinit var weeklyColumns: List<WeeklyColumn>
     private lateinit var infoBand: InfoBandView
+    // layout47: bottom alert-area placeholders, shown only in
+    // portrait reorder / landscape edit mode while no actual
+    // warning is up, so the reserved strip reads as reserved.
+    private var portraitAlertPlaceholder: View? = null
+    private var landscapeAlertPlaceholder: View? = null
     private var bandJob: Job? = null
     private var bandSignature: String? = null
     private var lastWeeklyKey: String? = null
     private var lastPrecipText: String? = null
 
-    // v9.2 landscape (Echo) calendar card: a fixed-height card in
-    // the portrait group between the avatar and the weekly panel.
-    // The portrait group is what the burn-in walk moves, so the
-    // card swaps sides together with the avatar. While the card is
+    // v9.2 landscape (Echo) calendar card: a fixed-height card
+    // between the avatar and the weekly panel (its own movable
+    // widget since layout47). While the card is
     // shown the avatar element shrinks to about 2/3; while the card
     // is hidden the layout is exactly the traditional one. Only
     // built in the landscape layout; the phone uses the portrait
@@ -670,6 +788,15 @@ class MainActivity : Activity() {
             fade.animate().cancel()
             incoming.setImageBitmap(bitmap)
             incoming.visibility = View.VISIBLE
+            // layout54/57: the incoming photo must sit above
+            // the outgoing one, or every other transition
+            // animates hidden behind it. Order the trio with
+            // negative Z only: bringToFront() lifted the
+            // photo above the whole UI (owner report
+            // 2027-01-01: wallpaper covered everything).
+            outgoing.translationZ = -2f
+            incoming.translationZ = -1f
+            fade.translationZ = -0.5f
             val first = !hasImage
             when {
                 first || transition == SlideTransition.NONE -> {
@@ -792,7 +919,7 @@ class MainActivity : Activity() {
 
     // Setup views
     private lateinit var setupStepHeader: TextView
-    private lateinit var setupCloseBtn: TextView
+    private lateinit var setupCloseBtn: View
     private lateinit var setupTitle: TextView
     private lateinit var setupStatus: TextView
     private lateinit var setupPrimaryBtn: TextView
@@ -849,6 +976,15 @@ class MainActivity : Activity() {
             isSelected = true
             setTextColor(0xFFE8ECF7.toInt())
             background = roundedBg(0xE61A2138.toInt(), radius, 0xFF4A5878.toInt(), 1)
+            // layout45: the plate straddles / sits on the avatar
+            // disc; without its own listener a tap on it fell
+            // through to the disc and started a call. It is not
+            // a talk button, so treat it as empty area: menu
+            // toggle only.
+            setOnClickListener {
+                if (menuAutoHideEnabled()) setMenuShown(!menuShown)
+                else setMenuShown(true)
+            }
         }
 
     /** Sizes the nameplate to its FIXED width (see
@@ -955,11 +1091,11 @@ class MainActivity : Activity() {
         if (wide) {
             blockLp.leftMargin = 24; blockLp.topMargin = 208
             blockLp.width = 598
-            blockLp.height = if (landscapeCalBand) 126 else 154
+            blockLp.height = (if (landscapeCalBand) 12 else 40) + 38 * annivRows()
         } else {
             blockLp.leftMargin = 344; blockLp.topMargin = 196
             blockLp.width = 278
-            blockLp.height = if (landscapeCalBand) 138 else 166
+            blockLp.height = (if (landscapeCalBand) 24 else 52) + 38 * annivRows()
         }
         annivBlock.layoutParams = blockLp
         val headLp = annivHeading.layoutParams as? FrameLayout.LayoutParams ?: return
@@ -974,7 +1110,7 @@ class MainActivity : Activity() {
                 if (wide) {
                     lp.leftMargin = 14; lp.topMargin = 34
                     lp.width = 570
-                    lp.height = if (landscapeCalBand) 86 else 114
+                    lp.height = 38 * annivRows()
                 } else {
                     lp.leftMargin = 12; lp.topMargin = 34
                     lp.width = 254
@@ -986,6 +1122,9 @@ class MainActivity : Activity() {
             annivRenderKey = ""
             renderAnniversaries(EchoMuseRuntime.state.value)
         }
+        // layout46: the base position just moved; keep a
+        // user-moved widget on-canvas (offset rides along).
+        clampLandscapeWidgetOffsets()
     }
 
     private fun makeAnnivLine(sizePx: Int): TextView =
@@ -1021,10 +1160,24 @@ class MainActivity : Activity() {
         annivScrollContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        annivScrollView = ScrollView(this).apply {
+        // layout44: auto-scroll only, like the calendar card.
+        // Manual touch scrolling is disabled in both
+        // orientations (it snapped back on release anyway);
+        // touches fall through to the parent, so the portrait
+        // long-press reorder and the tap-to-toggle menu still
+        // work on this block. Programmatic scrollTo (the crawl)
+        // is unaffected.
+        annivScrollView = object : ScrollView(this) {
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean =
+                false
+
+            override fun onTouchEvent(ev: MotionEvent): Boolean = false
+        }.apply {
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
+            isClickable = false
+            isFocusable = false
             addView(
                 annivScrollContent,
                 FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
@@ -1090,19 +1243,29 @@ class MainActivity : Activity() {
     }
 
     /** Renders the anniversary block from the state: today's
-     *  items only (a snapshot dated any other day renders as
-     *  nothing, so yesterday's list can never linger past
-     *  midnight), paged by [AnniversaryPolicy]. */
+     *  items only (a snapshot dated any other day never shows,
+     *  so yesterday's list can never linger past midnight),
+     *  paged by [AnniversaryPolicy]. layout38: while today's
+     *  items are still missing (not fetched yet, or the fetch
+     *  failed and the board loop is retrying on its existing
+     *  60 s cadence), the block stays up with a single
+     *  "取得中…" / "Loading…" line instead of vanishing, in
+     *  both orientations. Only a disabled board hides it. */
     private fun renderAnniversaries(st: EchoMuseUiState) {
         if (!::annivBlock.isInitialized) return
         val snap = st.anniversaries
         val items = if (snap.dateIso == LocalDate.now().toString()) snap.items else emptyList()
-        if (items.isEmpty()) {
+        if (items.isEmpty() && !st.boardEnabled) {
             annivRenderKey = ""
             annivBlock.visibility = View.GONE
             return
         }
-        val key = snap.dateIso + "|" + items.hashCode() + "|" + annivTextSizePx
+        val loading = items.isEmpty()
+        val key = if (loading) {
+            "loading|" + (if (L10n.english) "en" else "ja") + "|" + annivTextSizePx
+        } else {
+            snap.dateIso + "|" + items.hashCode() + "|" + annivTextSizePx
+        }
         if (key == annivRenderKey) {
             // layout22: a rebuilt block starts GONE; if the key
             // already matches, still make sure it is shown
@@ -1115,12 +1278,20 @@ class MainActivity : Activity() {
         annivRenderKey = key
         if (::annivScrollContent.isInitialized) {
             annivScrollContent.removeAllViews()
-            items.forEach { item ->
-                val line = label(annivDisplayText(item), annivTextSizePx.toInt()).apply {
+            // layout38: the loading placeholder is one muted
+            // line in the same scroll body, so the block keeps
+            // its exact geometry in both orientations.
+            val displayItems = if (loading) {
+                listOf(L10n.t("取得中…", "Loading…"))
+            } else {
+                items.map { annivDisplayText(it) }
+            }
+            displayItems.forEach { item ->
+                val line = label(item, annivTextSizePx.toInt()).apply {
                     gravity = Gravity.START or Gravity.TOP
                     includeFontPadding = false
                     setLineSpacing(0f, 1.05f)
-                    setTextColor(0xFFE8ECF7.toInt())
+                    setTextColor(if (loading) 0xFFB4C1DF.toInt() else 0xFFE8ECF7.toInt())
                 }
                 annivScrollContent.addView(
                     line,
@@ -1154,6 +1325,11 @@ class MainActivity : Activity() {
         val hasToday = snap.dateIso == LocalDate.now().toString() && snap.items.isNotEmpty()
         if (!hasToday) {
             annivPageStartedMs = 0L
+            // layout38: still render (key-guarded, so this is
+            // a no-op once shown) so the midnight rollover
+            // swaps yesterday's items for the loading line
+            // within a second, even if no state update lands.
+            renderAnniversaries(st)
             return
         }
         if (annivPageStartedMs == 0L) annivPageStartedMs = SystemClock.uptimeMillis()
@@ -1188,14 +1364,18 @@ class MainActivity : Activity() {
     private lateinit var captionScaleValue: TextView
     private lateinit var silenceTimeoutSlider: SeekBar
     private lateinit var silenceTimeoutValue: TextView
+    private lateinit var micThresholdSlider: SeekBar
+    private lateinit var micThresholdValue: TextView
     private lateinit var frameLeadSlider: SeekBar
     private lateinit var frameLeadValue: TextView
     private lateinit var frameWidthSlider: SeekBar
     private lateinit var frameWidthValue: TextView
     private lateinit var frameColorButtons: Map<Int, TextView>
     private lateinit var kioskSwitch: android.widget.Switch
+    private lateinit var echoGuardSwitch: android.widget.Switch
     private lateinit var detectionLogStatus: TextView
     private lateinit var boardSwitch: android.widget.Switch
+    private lateinit var menuAutoHideSwitch: android.widget.Switch
     private lateinit var weeklyHeading: TextView
     private lateinit var regionPrefButton: TextView
     private lateinit var regionAreaButton: TextView
@@ -1250,6 +1430,18 @@ class MainActivity : Activity() {
     private lateinit var tomorrowTempsText: TextView
     private lateinit var calendarCard: FrameLayout
     private lateinit var calendarRows: LinearLayout
+    // layout43: fixed 3-row viewport inside the portrait
+    // calendar card; overflowing rows crawl inside it (the
+    // landscape card's seamless-loop technique) instead of
+    // growing the card and shrinking the whole stack.
+    private lateinit var calendarViewport: FrameLayout
+    private lateinit var calendarFadeTop: View
+    private lateinit var calendarFadeBottom: View
+    private var portraitCalJob: Job? = null
+    // Height of one copy of the portrait calendar rows, and of
+    // a single row, in device px (see updateCalendarCard).
+    private var portraitCalContentH = 0
+    private var portraitCalRowH = 0
     private lateinit var portraitCalTabToday: TextView
     private lateinit var portraitCalTabTomorrow: TextView
     private var lastCalendarKey: String? = null
@@ -1359,6 +1551,7 @@ class MainActivity : Activity() {
                 updateClockText()
                 updateCallRemainingText()
                 checkSettingsAutoReturn()
+                pollMenuVisibility()
                 tickSlideshow()
                 tickAnniversaries()
                 if (portraitMode) {
@@ -1368,8 +1561,12 @@ class MainActivity : Activity() {
                     updateCalendarCard()
                     tickBatteryMonitor()
                 } else {
+                    // layout46: no burn-in drift while arranging
+                    // landscape widgets (the panel would shift
+                    // under the finger); tick(false) also parks
+                    // the panel back at translation 0.
                     walk.tick(standbyContainer.isShown && hasWindowFocus() && settingsOverlay.visibility != View.VISIBLE &&
-                        webSetupOverlay.visibility != View.VISIBLE,
+                        webSetupOverlay.visibility != View.VISIBLE && !landscapeEditMode,
                         EchoMuseRuntime.state.value.nightDimEnabled)
                     // Timed events drop off the card as they end;
                     // the updater is key-guarded, so this is cheap.
@@ -1520,7 +1717,15 @@ class MainActivity : Activity() {
     private fun ensureScreenUnlockedAndAwake() {
         setShowWhenLocked(true)
         setTurnScreenOn(true)
-        getSystemService(KeyguardManager::class.java)?.requestDismissKeyguard(this, null)
+        // layout58: only dismiss a non-secure keyguard.
+        // Requesting dismissal over a PIN/pattern lock pops
+        // the PIN pad over the standby/call screen (owner
+        // photo 2027-01-01). showWhenLocked already keeps
+        // this screen visible above the lock.
+        val km = getSystemService(KeyguardManager::class.java)
+        if (km != null && !km.isKeyguardSecure) {
+            km.requestDismissKeyguard(this, null)
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // Belt and braces against the phone's screensaver /
         // display sleep kicking in during standby: the view-level
@@ -1950,52 +2155,924 @@ class MainActivity : Activity() {
         return handled
     }
 
-    // layout21: show/hide the landscape standby icon buttons with
-    // a short fade. INVISIBLE (not GONE) keeps their fixed places
-    // and, importantly, makes them untouchable while hidden, so a
-    // tap where a button would be just toggles them back on.
-    private fun setLandscapeIconsShown(shown: Boolean) {
-        landscapeIconsShown = shown
-        for (btn in landscapeIconBtns) {
-            btn.animate().cancel()
+    // ---- layout44: top menu auto-hide (both orientations) ----
+
+    private fun uiPrefs() =
+        getSharedPreferences("kiosk_muse_ui", Context.MODE_PRIVATE)
+
+    private fun menuAutoHideEnabled(): Boolean =
+        uiPrefs().getBoolean("menu_auto_hide", true)
+
+    // Show/hide the top menu with a short fade. Landscape icons
+    // go INVISIBLE (fixed places in the 960x480 canvas, and
+    // untouchable while hidden so a tap there toggles them back
+    // on). The portrait header goes GONE instead: it is a stack
+    // item, so hiding it lets the cards below move up and
+    // fitPortraitStack re-fits without leaving an empty band;
+    // showing it again re-fits with the header included, so no
+    // card is ever cut off either way.
+    private fun setMenuShown(shown: Boolean) {
+        menuShown = shown
+        for (view in menuBarViews) {
+            view.animate().cancel()
             if (shown) {
-                btn.visibility = View.VISIBLE
-                btn.animate().alpha(1f).setDuration(180).start()
+                view.visibility = View.VISIBLE
+                view.animate().alpha(1f).setDuration(180).start()
             } else {
-                btn.animate().alpha(0f).setDuration(180)
+                view.animate().alpha(0f).setDuration(180)
                     .withEndAction {
-                        if (!landscapeIconsShown) btn.visibility = View.INVISIBLE
+                        if (!menuShown) {
+                            view.visibility =
+                                if (portraitMode) View.GONE else View.INVISIBLE
+                        }
                     }
                     .start()
             }
         }
-        if (shown) scheduleLandscapeIconsAutoHide()
-        else landscapeIconBtns.firstOrNull()
-            ?.removeCallbacks(landscapeIconsAutoHide)
+        if (shown) scheduleMenuAutoHide()
+        else menuHideHandler.removeCallbacks(menuAutoHide)
     }
 
-    private fun scheduleLandscapeIconsAutoHide() {
-        val anchor = landscapeIconBtns.firstOrNull() ?: return
-        anchor.removeCallbacks(landscapeIconsAutoHide)
-        anchor.postDelayed(landscapeIconsAutoHide, 5_000L)
+    private fun scheduleMenuAutoHide() {
+        menuHideHandler.removeCallbacks(menuAutoHide)
+        if (!menuAutoHideEnabled() || reorderMode || landscapeEditMode) return
+        menuHideHandler.postDelayed(menuAutoHide, 4_000L)
+    }
+
+    /** Show the menu and (when auto-hide is on) hide it again
+     *  after a few seconds: startup, rotation, return to standby
+     *  from a call / settings, so the way into settings is never
+     *  a mystery for a first-time user. */
+    private fun showMenuBriefly() {
+        setMenuShown(true)
+    }
+
+    /** Detect "back on the standby screen" transitions (stage
+     *  change into STANDBY, settings overlay closing) and show
+     *  the menu briefly. Called from renderState and the 1s
+     *  clock tick, since closing settings does not always emit
+     *  a state change. */
+    private fun pollMenuVisibility() {
+        if (!::settingsOverlay.isInitialized) return
+        val stage = EchoMuseRuntime.state.value.effectiveStage
+        if (stage != ScreenStage.STANDBY && landscapeEditMode) {
+            exitLandscapeEditMode()
+        }
+        val settingsVisible = settingsOverlay.visibility == View.VISIBLE
+        if (stage == ScreenStage.STANDBY &&
+            (lastStageForMenu != ScreenStage.STANDBY ||
+                (lastSettingsVisibleForMenu && !settingsVisible))
+        ) {
+            showMenuBriefly()
+        }
+        lastStageForMenu = stage
+        lastSettingsVisibleForMenu = settingsVisible
+    }
+
+    // ---- layout44: portrait widget reorder ----
+
+    // layout47: the warning band ("info" in older saves) is no
+    // longer a reorderable widget -- it is fixed at the very
+    // bottom in both orientations. A saved order containing
+    // "info" simply filters it out in loadWidgetOrder.
+    private val defaultWidgetOrder = listOf(
+        "anniv", "talk", "weather", "weekly", "calendar", "news", "stock", "chart1", "chart2", "chart3", "sticky",
+    )
+
+    private fun loadWidgetOrder(): List<String> {
+        val saved = uiPrefs().getString("portrait_widget_order", null)
+            ?.split(",")
+            ?.filter { it in defaultWidgetOrder }
+            ?.distinct()
+            .orEmpty()
+        // Unknown / missing ids (corrupt or older data) fall back
+        // to the default order for the rest.
+        return saved + defaultWidgetOrder.filter { it !in saved }
+    }
+
+    private fun saveWidgetOrder(order: List<String>) {
+        uiPrefs().edit()
+            .putString("portrait_widget_order", order.joinToString(","))
+            .apply()
+    }
+
+    private fun currentWidgetOrder(): List<String> {
+        val stack = portraitStack ?: return defaultWidgetOrder
+        return portraitWidgets
+            .sortedBy { stack.indexOfChild(it.second) }
+            .map { it.first }
+    }
+
+    /** Put the reorderable widgets into [order] below the fixed
+     *  header (index 0) and hero (index 1). Hidden widgets keep
+     *  their slot in the order, so they return to the saved
+     *  place when they reappear. */
+    private fun applyWidgetOrder(order: List<String>) {
+        val stack = portraitStack ?: return
+        val byId = portraitWidgets.toMap()
+        for (id in order) byId[id]?.let { stack.removeView(it) }
+        order.forEachIndexed { i, id ->
+            byId[id]?.let { stack.addView(it, 2 + i) }
+        }
+        stack.requestLayout()
+    }
+
+    private fun enterReorderMode() {
+        reorderMode = true
+        // layout47: the bottom strip is reserved for alerts:
+        // show its placeholder (unless a real warning is up)
+        // and keep the reorder bar above it.
+        if (::infoBand.isInitialized && infoBand.visibility != View.VISIBLE) {
+            portraitAlertPlaceholder?.visibility = View.VISIBLE
+        }
+        (reorderBar?.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            lp.bottomMargin = (198f * portraitUnit).toInt()
+            reorderBar?.layoutParams = lp
+        }
+        reorderBarHeightPx = (316f * portraitUnit).toInt()
+        // The menu stays exactly as it is during reorder (shown
+        // or hidden); only the auto-hide timer pauses, so the
+        // stack does not reflow under the finger.
+        menuHideHandler.removeCallbacks(menuAutoHide)
+        reorderBar?.visibility = View.VISIBLE
+        val radius = 42f * portraitUnit
+        for ((_, view) in portraitWidgets) {
+            if (view.visibility != View.VISIBLE) continue
+            view.foreground = roundedBg(
+                0x14FFFFFF, radius, 0x8C3DD598.toInt(),
+                (3f * portraitUnit).toInt().coerceAtLeast(1),
+            )
+        }
+        // Re-fit with the reorder bar's height reserved.
+        portraitStack?.requestLayout()
+    }
+
+    private fun exitReorderMode() {
+        endWidgetDrag(save = true)
+        reorderMode = false
+        portraitAlertPlaceholder?.visibility = View.GONE
+        reorderBarHeightPx = (150f * portraitUnit).toInt()
+        reorderBar?.visibility = View.GONE
+        for ((_, view) in portraitWidgets) view.foreground = null
+        saveWidgetOrder(currentWidgetOrder())
+        portraitStack?.requestLayout()
+        scheduleMenuAutoHide()
+    }
+
+    private fun resetWidgetOrder() {
+        // No confirmation (owner request): one tap returns to the
+        // default order, still in reorder mode.
+        applyWidgetOrder(defaultWidgetOrder)
+        saveWidgetOrder(defaultWidgetOrder)
+    }
+
+    private fun widgetAt(y: Float): View? =
+        portraitWidgets.map { it.second }
+            .firstOrNull {
+                it.visibility == View.VISIBLE && y >= it.top && y < it.bottom
+            }
+
+    private fun startWidgetDrag(view: View, fingerY: Float) {
+        dragView = view
+        portraitSelectedId =
+            portraitWidgets.firstOrNull { it.second === view }?.first
+        dragGrabOffsetY = fingerY - view.top
+        view.animate().cancel()
+        view.elevation = 24f * portraitUnit
+        view.alpha = 0.96f
+        view.scaleX = 1.015f
+        view.scaleY = 1.015f
+    }
+
+    private fun endWidgetDrag(save: Boolean) {
+        val view = dragView ?: return
+        dragView = null
+        view.animate().translationY(0f).scaleX(1f).scaleY(1f)
+            .alpha(1f).setDuration(180)
+            .withEndAction { view.elevation = 0f }
+            .start()
+        if (save) saveWidgetOrder(currentWidgetOrder())
+    }
+
+    /** Drag handling in stack-local coordinates. Android
+     *  transforms touch events into the stack's own coordinate
+     *  system, so the fitPortraitStack scale (tablet shrink) and
+     *  the burn-in drift are already accounted for and fingerY
+     *  compares directly with child tops. */
+    private fun dragWidgetTo(fingerY: Float) {
+        val stack = portraitStack ?: return
+        val dragged = dragView ?: return
+        val visible = portraitWidgets.map { it.second }
+            .filter { it.visibility == View.VISIBLE }
+            .sortedBy { stack.indexOfChild(it) }
+        if (dragged !in visible) return
+        val areaTop = visible.minOf { it.top }.toFloat()
+        val areaBottom = visible.maxOf { it.bottom }.toFloat()
+        val visualTop = (fingerY - dragGrabOffsetY)
+            .coerceIn(areaTop, areaBottom - dragged.height)
+        dragged.translationY = visualTop - dragged.top
+        val center = visualTop + dragged.height / 2f
+        val others = visible.filter { it != dragged }
+        val targetIndex = others.count {
+            it.top + it.height / 2f < center
+        }
+        val currentIndex = visible.indexOf(dragged)
+        if (targetIndex == currentIndex) return
+        // FLIP: remember where each sibling visually is, reorder,
+        // then offset siblings by the difference and animate them
+        // to their new slots so they slide out of the way.
+        val oldVisualTops = visible.associateWith { it.top + it.translationY }
+        val newVisible = others.toMutableList()
+            .apply { add(targetIndex, dragged) }
+        // Rebuild the full order, keeping hidden widgets in
+        // their existing slots.
+        val fullIds = currentWidgetOrder().toMutableList()
+        val visibleIds = newVisible.map { view ->
+            portraitWidgets.first { it.second == view }.first
+        }
+        var nextVisible = 0
+        for (i in fullIds.indices) {
+            val view = portraitWidgets.first { it.first == fullIds[i] }.second
+            if (view.visibility == View.VISIBLE) {
+                fullIds[i] = visibleIds[nextVisible++]
+            }
+        }
+        applyWidgetOrder(fullIds)
+        // Predict the new layout tops (visible widgets stack
+        // sequentially from the area top) so translations can be
+        // set in the same frame, before the layout pass runs.
+        var y = areaTop
+        for (view in newVisible) {
+            val lp = view.layoutParams as LinearLayout.LayoutParams
+            if (view == dragged) {
+                view.translationY = visualTop - y
+            } else {
+                val delta = (oldVisualTops[view] ?: y) - y
+                view.animate().cancel()
+                view.translationY = delta
+                view.animate().translationY(0f).setDuration(180).start()
+            }
+            y += view.height + lp.bottomMargin
+        }
+    }
+
+    /** Touch interception for the portrait stack: long-press on
+     *  a widget enters reorder mode and starts dragging it;
+     *  in reorder mode every touch is intercepted so the talk
+     *  button, calendar tabs etc. cannot fire. Normal taps pass
+     *  through untouched. */
+    private fun portraitStackIntercept(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                reorderDownX = ev.x
+                reorderDownY = ev.y
+                reorderLastY = ev.y
+                pendingReorderView = widgetAt(ev.y)
+                if (!reorderMode) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastTapMs < 450) {
+                        lastTapMs = 0
+                        enterReorderMode()
+                        return true
+                    }
+                    lastTapMs = now
+                }
+                if (reorderMode) {
+                    pendingReorderView?.let { startWidgetDrag(it, ev.y) }
+                    return true
+                }
+                return false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                reorderLastY = ev.y
+                if (reorderMode) return true
+                val slop = 24f * portraitUnit
+                if (kotlin.math.abs(ev.x - reorderDownX) > slop ||
+                    kotlin.math.abs(ev.y - reorderDownY) > slop
+                ) {
+                    menuHideHandler.removeCallbacks(reorderLongPress)
+                    pendingReorderView = null
+                }
+                return false
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                menuHideHandler.removeCallbacks(reorderLongPress)
+                if (ev.actionMasked == MotionEvent.ACTION_UP && !reorderMode) {
+                    val now = System.currentTimeMillis()
+                    val view = pendingReorderView
+                    if (view != null && view === lastTapView && now - lastTapMs < 400) {
+                        lastTapMs = 0
+                        lastTapView = null
+                        enterReorderMode()
+                    } else {
+                        lastTapMs = now
+                        lastTapView = view
+                    }
+                }
+                pendingReorderView = null
+                return reorderMode
+            }
+        }
+        return reorderMode
+    }
+
+    private fun portraitStackTouch(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_MOVE -> dragWidgetTo(ev.y)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                endWidgetDrag(save = true)
+        }
+        return true
+    }
+
+    // ---- layout46: landscape widget free-move ----
+
+    private fun loadLandscapeWidgetOffsets(): Map<String, Pair<Int, Int>> {
+        val raw = uiPrefs().getString("landscape_widget_pos", null)
+            ?: return emptyMap()
+        return raw.split(",").mapNotNull { entry ->
+            val parts = entry.split(":")
+            val x = parts.getOrNull(1)?.toIntOrNull()
+            val y = parts.getOrNull(2)?.toIntOrNull()
+            if (parts.size == 3 && x != null && y != null) {
+                parts[0] to (x to y)
+            } else {
+                null
+            }
+        }.toMap()
+    }
+
+    private fun saveLandscapeWidgetOffsets() {
+        val value = landscapeWidgets.joinToString(",") { (id, view) ->
+            "$id:${view.translationX.toInt()}:${view.translationY.toInt()}"
+        }
+        uiPrefs().edit().putString("landscape_widget_pos", value).apply()
+    }
+
+    private fun landscapeWidgetName(id: String): String = when (id) {
+        "talk" -> L10n.t("タップして話す", "Talk button")
+        "calendar" -> L10n.t("予定", "Calendar")
+        "weekly" -> L10n.t("週間予報", "Weekly")
+        "avatar" -> L10n.t("アバター", "Avatar")
+        "anniv" -> L10n.t("今日は何の日", "Anniversaries")
+        "weather" -> L10n.t("天気", "Weather")
+        "clock" -> L10n.t("時計", "Clock")
+        else -> id
+    }
+
+    private fun loadLandscapeWidgetScales(): Map<String, Float> {
+        val raw = uiPrefs().getString("landscape_widget_scale", null)
+            ?: return emptyMap()
+        return raw.split(",").mapNotNull { entry ->
+            val parts = entry.split(":")
+            val pct = parts.getOrNull(1)?.toIntOrNull()
+            if (parts.size == 2 && pct != null) {
+                parts[0] to (pct.coerceIn(50, 200) / 100f)
+            } else {
+                null
+            }
+        }.toMap()
+    }
+
+    private fun saveLandscapeWidgetScales() {
+        val value = landscapeWidgets.joinToString(",") { (id, view) ->
+            "$id:${(view.scaleX * 100).toInt()}"
+        }
+        uiPrefs().edit().putString("landscape_widget_scale", value).apply()
+    }
+
+    private fun loadLandscapeWidgetColors() {
+        val raw = uiPrefs().getString("landscape_widget_color", null)
+        landscapeWidgetColors = if (raw == null) {
+            mutableMapOf()
+        } else {
+            raw.split(",").mapNotNull { entry ->
+                val parts = entry.split(":")
+                val argb = parts.getOrNull(1)?.toLongOrNull(16)?.toInt()
+                if (parts.size == 2 && argb != null) parts[0] to argb else null
+            }.toMap().toMutableMap()
+        }
+    }
+
+    private fun saveLandscapeWidgetColors() {
+        val value = landscapeWidgetColors.entries.joinToString(",") { (id, argb) ->
+            "$id:${argb.toLong().and(0xFFFFFFFFL).toString(16)}"
+        }
+        uiPrefs().edit().putString("landscape_widget_color", value).apply()
+    }
+
+    private fun applyLandscapeWidgetColor(id: String, view: View) {
+        val argb = landscapeWidgetColors[id]
+        if (argb == null) {
+            view.background = landscapeWidgetOriginalBg[id]
+            return
+        }
+        val radius = when (id) {
+            "talk" -> 37f
+            "avatar" -> 24f
+            else -> 16f
+        }
+        view.background = if (id == "talk" && landscapeEditMode) {
+            roundedBg(argb, radius, 0xFF3DD598.toInt(), 5)
+        } else {
+            roundedBg(argb, radius)
+        }
+    }
+
+    private fun applyLandscapeWidgetColors() {
+        loadLandscapeWidgetColors()
+        for ((id, view) in landscapeWidgets) applyLandscapeWidgetColor(id, view)
+    }
+
+    private fun applyLandscapeWidgetScales() {
+        val saved = loadLandscapeWidgetScales()
+        for ((id, view) in landscapeWidgets) {
+            val s = saved[id] ?: 1f
+            view.scaleX = s
+            view.scaleY = s
+        }
+    }
+
+    private fun selectLandscapeWidget(id: String?) {
+        landscapeSelectedId = id
+        val view = landscapeWidgets.firstOrNull { it.first == id }?.second
+        val pct = ((view?.scaleX ?: 1f) * 100).toInt()
+        landscapeScaleBar?.progress = pct - 50
+        landscapeOpacityBar?.progress =
+            id?.let { landscapeWidgetColors[it] }?.let { android.graphics.Color.alpha(it) }
+                ?: 0x73
+        landscapeScaleLabel?.text = if (id == null) {
+            L10n.t("大きさ", "Size")
+        } else {
+            L10n.t(
+                "${landscapeWidgetName(id)} ${pct}%",
+                "${landscapeWidgetName(id)} ${pct}%",
+            )
+        }
+        for ((wid, w) in landscapeWidgets) {
+            if (w.visibility == View.VISIBLE) {
+                landscapeWidgetOutline(wid, w, strong = wid == id)
+            }
+        }
+    }
+
+    /** Clamp a translation so the widget stays fully on the
+     *  grown canvas (layout47: the real screen edges, in
+     *  design coordinates): it can be moved anywhere, but
+     *  never lost off an edge. */
+    private fun clampLandscapeOffset(
+        view: View,
+        tx: Float,
+        ty: Float,
+    ): Pair<Float, Float> {
+        val lp = view.layoutParams as? FrameLayout.LayoutParams
+            ?: return tx to ty
+        val baseW = if (lp.width > 0) lp.width else view.width
+        val baseH = if (lp.height > 0) lp.height else view.height
+        val w = baseW * view.scaleX
+        val h = baseH * view.scaleY
+        // Scaling is about the centre, so the drawn box is
+        // inset by half the size change on each side.
+        val insetX = (baseW - w) / 2f
+        val insetY = (baseH - h) / 2f
+        val minTx = -lp.leftMargin - landscapeOffsetX - insetX
+        val minTy = -lp.topMargin - landscapeOffsetY - insetY
+        val maxTx = (landscapeCanvasW - landscapeOffsetX - w - lp.leftMargin - insetX)
+            .coerceAtLeast(minTx)
+        val maxTy = (landscapeCanvasH - landscapeOffsetY - h - lp.topMargin - insetY)
+            .coerceAtLeast(minTy)
+        return tx.coerceIn(minTx, maxTx) to ty.coerceIn(minTy, maxTy)
+    }
+
+    /** Re-clamp every widget after an automatic layout change
+     *  (anniversary wide/narrow, info-band lifts) moved its base
+     *  position: the user's offset rides along, but the widget
+     *  must never end up off-canvas and ungrabbable. */
+    private fun clampLandscapeWidgetOffsets() {
+        for ((_, view) in landscapeWidgets) {
+            if (view.translationX == 0f && view.translationY == 0f &&
+                view.scaleX == 1f
+            ) continue
+            val (tx, ty) = clampLandscapeOffset(
+                view, view.translationX, view.translationY,
+            )
+            view.translationX = tx
+            view.translationY = ty
+        }
+    }
+
+    private fun applyLandscapeWidgetOffsets() {
+        val saved = loadLandscapeWidgetOffsets()
+        for ((id, view) in landscapeWidgets) {
+            val (x, y) = saved[id] ?: continue
+            val (tx, ty) = clampLandscapeOffset(view, x.toFloat(), y.toFloat())
+            view.translationX = tx
+            view.translationY = ty
+        }
+    }
+
+    private fun landscapeWidgetOutline(id: String, view: View, strong: Boolean) {
+        // layout48: identify the talk pill by id, not by
+        // view === talk -- the shared talk field is reassigned
+        // by the portrait layout, so the identity check missed
+        // in landscape and the pill got the thin card outline,
+        // which the owner could not see at all on the tablet.
+        // The pill now gets an opaque, thicker green stroke.
+        val isTalk = id == "talk"
+        val radius = if (isTalk) 29f else 16f
+        val stroke = if (isTalk) {
+            if (strong) 6 else 5
+        } else {
+            if (strong) 3 else 2
+        }
+        view.foreground = roundedBg(
+            if (strong) 0x26FFFFFF else 0x14FFFFFF, radius,
+            if (isTalk) 0xFF3DD598.toInt() else 0x8C3DD598.toInt(), stroke,
+        )
+    }
+
+    private fun enterLandscapeEditMode() {
+        landscapeEditMode = true
+        applyShowPrefs()
+        // The menu stays as it is; only its auto-hide pauses,
+        // like portrait reorder.
+        menuHideHandler.removeCallbacks(menuAutoHide)
+        for ((id, view) in landscapeWidgets) {
+            if (view.visibility == View.VISIBLE) {
+                landscapeWidgetOutline(id, view, strong = false)
+            }
+        }
+        // layout47: show the reserved alert strip placeholder
+        // unless a real warning is already occupying it.
+        if (!::infoBand.isInitialized || infoBand.visibility != View.VISIBLE) {
+            landscapeAlertPlaceholder?.visibility = View.VISIBLE
+        }
+        landscapeEditBar?.visibility = View.VISIBLE
+        landscapeEditBar?.bringToFront()
+        // layout62: reserved-but-empty areas show a faint
+        // sample in edit mode, so nobody parks a widget on
+        // top of the spot where the "next 2 hours" precip
+        // panel (or a pinned notice) will appear.
+        if (::precipPanel.isInitialized &&
+            precipPanel.visibility != View.VISIBLE && false
+        ) {
+            precipSampleShown = true
+            precipPanel.visibility = View.VISIBLE
+            precipPanel.alpha = 0.45f
+            precipTextView.text =
+                L10n.t("雨が近づくとここに出ます", "Rain soon shows here")
+            layoutLandscapeAnniv(wide = true)
+        }
+        applyShowPrefs()
+        if (::pinnedNoticeView.isInitialized &&
+            pinnedNoticeView.text.isNullOrEmpty()
+        ) {
+            pinnedNoticeView.text =
+                L10n.t("お知らせはここに出ます", "Notices show here")
+            pinnedNoticeView.alpha = 0.45f
+        }
+        // layout49: talk pill outline via background (see
+        // renderStandby); apply now, not on next label change.
+        if (::talk.isInitialized) {
+            talk.foreground = null
+            talk.background = roundedBg(
+                landscapeWidgetColors["talk"] ?: 0x20FFFFFF, 37f,
+                0xFF3DD598.toInt(), 5,
+            )
+        }
+    }
+
+    private fun exitLandscapeEditMode() {
+        if (!landscapeEditMode) return
+        endLandscapeDrag(save = false)
+        // A reset animation still in flight must not be saved
+        // half-way: land every widget on the default spot first.
+        if (landscapeResetting) {
+            landscapeResetting = false
+            for ((_, view) in landscapeWidgets) {
+                view.animate().cancel()
+                view.translationX = 0f
+                view.translationY = 0f
+                view.scaleX = 1f
+                view.scaleY = 1f
+            }
+        }
+        landscapeEditMode = false
+        if (precipSampleShown) {
+            precipSampleShown = false
+            precipPanel.visibility = View.GONE
+            precipPanel.alpha = 1f
+            layoutLandscapeAnniv(wide = true)
+        }
+        if (::pinnedNoticeView.isInitialized &&
+            pinnedNoticeView.alpha < 1f
+        ) {
+            pinnedNoticeView.text = ""
+            pinnedNoticeView.alpha = 1f
+        }
+        landscapeAlertPlaceholder?.visibility = View.GONE
+        applyShowPrefs()
+        landscapeEditBar?.visibility = View.GONE
+        for ((_, view) in landscapeWidgets) view.foreground = null
+        if (::talk.isInitialized) {
+            talk.background = roundedBg(
+                landscapeWidgetColors["talk"] ?: 0x20FFFFFF, 37f,
+            )
+        }
+        saveLandscapeWidgetOffsets()
+        saveLandscapeWidgetScales()
+        scheduleMenuAutoHide()
+    }
+
+    private fun resetLandscapeWidgetOffsets() {
+        // No confirmation (same rule as portrait reorder): one
+        // tap returns every widget to its designed place, still
+        // in edit mode so it can be rearranged again right away.
+        uiPrefs().edit().remove("landscape_widget_pos")
+            .remove("landscape_widget_scale")
+            .remove("landscape_widget_color").apply()
+        landscapeWidgetColors.clear()
+        for ((id, view) in landscapeWidgets) applyLandscapeWidgetColor(id, view)
+        landscapeResetting = true
+        for ((_, view) in landscapeWidgets) {
+            view.animate().translationX(0f).translationY(0f)
+                .scaleX(1f).scaleY(1f)
+                .setDuration(220)
+                .withEndAction { landscapeResetting = false }
+                .start()
+        }
+    }
+
+    /** Topmost visible widget under the point, in panel (design
+     *  canvas) coordinates, translation included. The list is
+     *  ordered topmost-first at registration. */
+    private fun landscapeWidgetAt(x: Float, y: Float): View? =
+        landscapeWidgets.map { it.second }.firstOrNull { view ->
+            if (view.visibility != View.VISIBLE) return@firstOrNull false
+            val lp = view.layoutParams as? FrameLayout.LayoutParams
+                ?: return@firstOrNull false
+            val baseW = if (lp.width > 0) lp.width else view.width
+            val baseH = if (lp.height > 0) lp.height else view.height
+            val w = baseW * view.scaleX
+            val h = baseH * view.scaleY
+            val left = lp.leftMargin + view.translationX + (baseW - w) / 2f
+            val top = lp.topMargin + view.translationY + (baseH - h) / 2f
+            x >= left && x < left + w && y >= top && y < top + h
+        }
+
+    private fun startLandscapeDrag(view: View, fingerX: Float, fingerY: Float) {
+        landscapeResetting = false
+        landscapeDragView = view
+        selectLandscapeWidget(
+            landscapeWidgets.firstOrNull { it.second === view }?.first,
+        )
+        landscapeDownX = fingerX
+        landscapeDownY = fingerY
+        landscapeDragStartTx = view.translationX
+        landscapeDragStartTy = view.translationY
+        view.animate().cancel()
+        view.elevation = 16f
+        view.alpha = 0.96f
+        landscapeWidgetOutline(landscapeWidgets.firstOrNull { it.second === view }?.first ?: "", view, strong = true)
+    }
+
+    private fun dragLandscapeTo(fingerX: Float, fingerY: Float) {
+        val view = landscapeDragView ?: return
+        if (view.visibility != View.VISIBLE) {
+            endLandscapeDrag(save = true)
+            return
+        }
+        val (rawTx, rawTy) = clampLandscapeOffset(
+            view,
+            landscapeDragStartTx + (fingerX - landscapeDownX),
+            landscapeDragStartTy + (fingerY - landscapeDownY),
+        )
+        val (tx, ty) = snapLandscapeOffset(view, rawTx, rawTy)
+        view.translationX = tx
+        view.translationY = ty
+    }
+
+    /** Light snap while dragging: within [SNAP] design px of a
+     *  canvas edge or another visible widget's edge (aligned or
+     *  abutting), the dragged widget sticks to it. The result is
+     *  re-clamped so a snap target can never push it off-canvas. */
+    private fun snapLandscapeOffset(
+        view: View,
+        tx: Float,
+        ty: Float,
+    ): Pair<Float, Float> {
+        val lp = view.layoutParams as? FrameLayout.LayoutParams
+            ?: return tx to ty
+        val w = ((if (lp.width > 0) lp.width else view.width) * view.scaleX).toInt()
+        val h = ((if (lp.height > 0) lp.height else view.height) * view.scaleY).toInt()
+        val snap = 12f
+        // Candidate translations that put this widget's left edge
+        // on a target line, and its right edge on a target line.
+        val xTargets = mutableListOf(
+            -landscapeOffsetX, landscapeCanvasW - landscapeOffsetX,
+        )
+        val yTargets = mutableListOf(
+            -landscapeOffsetY, landscapeCanvasH - landscapeOffsetY,
+        )
+        for ((_, other) in landscapeWidgets) {
+            if (other === view || other.visibility != View.VISIBLE) continue
+            val olp = other.layoutParams as? FrameLayout.LayoutParams
+                ?: continue
+            val obw = if (olp.width > 0) olp.width else other.width
+            val obh = if (olp.height > 0) olp.height else other.height
+            val ow = obw * other.scaleX
+            val oh = obh * other.scaleY
+            val oLeft = olp.leftMargin + other.translationX + (obw - ow) / 2f
+            val oTop = olp.topMargin + other.translationY + (obh - oh) / 2f
+            xTargets += oLeft
+            xTargets += oLeft + ow
+            yTargets += oTop
+            yTargets += oTop + oh
+        }
+        fun snapped(value: Float, base: Int, size: Int, targets: List<Float>): Float {
+            var best = value
+            var bestDist = snap
+            for (target in targets) {
+                for (candidate in listOf(target - base, target - base - size)) {
+                    val dist = kotlin.math.abs(candidate - value)
+                    if (dist < bestDist) {
+                        bestDist = dist
+                        best = candidate
+                    }
+                }
+            }
+            return best
+        }
+        return clampLandscapeOffset(
+            view,
+            snapped(tx, lp.leftMargin, w, xTargets),
+            snapped(ty, lp.topMargin, h, yTargets),
+        )
+    }
+
+    private fun endLandscapeDrag(save: Boolean) {
+        val view = landscapeDragView ?: return
+        landscapeDragView = null
+        view.elevation = 0f
+        view.alpha = 1f
+        if (landscapeEditMode && view.visibility == View.VISIBLE) {
+            val id = landscapeWidgets.firstOrNull { it.second === view }?.first ?: ""
+            landscapeWidgetOutline(id, view, strong = id == landscapeSelectedId)
+        }
+        if (save) saveLandscapeWidgetOffsets()
+    }
+
+    private fun landscapePointIn(view: View?, x: Float, y: Float): Boolean {
+        if (view == null || view.visibility != View.VISIBLE) return false
+        val lp = view.layoutParams as? FrameLayout.LayoutParams ?: return false
+        val left = lp.leftMargin + view.translationX
+        val top = lp.topMargin + view.translationY
+        val w = if (lp.width > 0) lp.width else view.width
+        val h = if (lp.height > 0) lp.height else view.height
+        return x >= left && x < left + w && y >= top && y < top + h
+    }
+
+    /** Touch interception for the landscape panel: long-press a
+     *  widget to enter edit mode and start dragging it; in edit
+     *  mode every touch on a widget (or empty space) is
+     *  intercepted so the talk pill, avatar disc and calendar
+     *  tabs cannot fire, while the edit bar and the top menu
+     *  buttons keep working. Normal taps pass through
+     *  untouched. Panel-local coordinates are grown-canvas
+     *  pixels (Android transforms touches through the canvas
+     *  scale); subtracting the content offset converts them
+     *  to the design coordinates the margins use. */
+    private fun landscapePanelIntercept(ev: MotionEvent): Boolean {
+        val x = ev.x - landscapeOffsetX
+        val y = ev.y - landscapeOffsetY
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                landscapeDownX = x
+                landscapeDownY = y
+                landscapeLastX = x
+                landscapeLastY = y
+                val onEditBar = landscapePointIn(landscapeEditBar, x, y)
+                val onMenu = menuBarViews.any { landscapePointIn(it, x, y) }
+                pendingLandscapeView =
+                    if (onEditBar || onMenu) null else landscapeWidgetAt(x, y)
+                if (!landscapeEditMode && !onEditBar && !onMenu) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastTapMs < 450) {
+                        lastTapMs = 0
+                        enterLandscapeEditMode()
+                        return true
+                    }
+                    lastTapMs = now
+                }
+                if (landscapeEditMode) {
+                    // Only the edit bar works in edit mode; the top
+                    // menu buttons are swallowed so they cannot
+                    // misfire while arranging widgets.
+                    if (onEditBar) return false
+                    if (onMenu) return true
+                    pendingLandscapeView?.let {
+                        startLandscapeDrag(it, x, y)
+                    }
+                    return true
+                }
+                return false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                landscapeLastX = x
+                landscapeLastY = y
+                if (landscapeEditMode) return landscapeDragView != null
+                val slop = 16f
+                if (kotlin.math.abs(x - landscapeDownX) > slop ||
+                    kotlin.math.abs(y - landscapeDownY) > slop
+                ) {
+                    menuHideHandler.removeCallbacks(landscapeLongPress)
+                    pendingLandscapeView = null
+                }
+                return false
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                menuHideHandler.removeCallbacks(landscapeLongPress)
+                if (ev.actionMasked == MotionEvent.ACTION_UP && !landscapeEditMode) {
+                    val now = System.currentTimeMillis()
+                    val view = pendingLandscapeView
+                    if (view != null && view === lastTapView && now - lastTapMs < 400) {
+                        lastTapMs = 0
+                        lastTapView = null
+                        enterLandscapeEditMode()
+                    } else {
+                        lastTapMs = now
+                        lastTapView = view
+                    }
+                }
+                pendingLandscapeView = null
+                return landscapeEditMode && landscapeDragView != null
+            }
+        }
+        return landscapeEditMode && landscapeDragView != null
+    }
+
+    private fun landscapePanelTouch(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_MOVE -> dragLandscapeTo(
+                ev.x - landscapeOffsetX, ev.y - landscapeOffsetY,
+            )
+            MotionEvent.ACTION_UP -> {
+                val wasDragging = landscapeDragView != null
+                endLandscapeDrag(save = true)
+                // layout47: the panel now fills the whole
+                // screen, so empty-area taps (including the
+                // former letterbox bands) land here instead of
+                // on the outer frame's click listener. A short
+                // tap that no child consumed toggles the menu,
+                // same as the avatar disc / outer frame.
+                val x = ev.x - landscapeOffsetX
+                val y = ev.y - landscapeOffsetY
+                if (!wasDragging && !landscapeEditMode &&
+                    kotlin.math.abs(x - landscapeDownX) < 16f &&
+                    kotlin.math.abs(y - landscapeDownY) < 16f
+                ) {
+                    if (menuAutoHideEnabled()) setMenuShown(!menuShown)
+                    else setMenuShown(true)
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> endLandscapeDrag(save = true)
+        }
+        return true
     }
 
     private fun buildStandbyLayout(): FrameLayout {
-        // The standby design canvas is the Echo's fixed 960x480.
-        // On a phone in landscape (e.g. 1520x720) it is scaled to
-        // fit and centered, like the call canvas; unscaled, the
-        // elements sat at raw 960x480 coordinates and the weather
-        // panel / talk button fell off the visible area.
+        // layout46: a fresh landscape layout starts out of edit
+        // mode (rotation rebuilds every view).
+        landscapeEditMode = false
+        landscapeDragView = null
+        pendingLandscapeView = null
+        menuHideHandler.removeCallbacks(landscapeLongPress)
+        // The standby design area is the Echo's fixed 960x480.
+        // layout47: instead of letterboxing it (colored bands
+        // top/bottom on a 16:10 tablet, widgets unable to reach
+        // the real edges), the canvas grows to the screen
+        // aspect at the same scale -- 960x600 on that tablet,
+        // ~1013x480 on a 19:9 phone. The designed content
+        // stays centered inside it, the wallpaper fills the
+        // whole canvas, and free-move can use the full screen.
+        // Seed the size from the display metrics so saved
+        // widget offsets clamp against the real edges right
+        // away; the layout listener below corrects it to the
+        // actual window size.
+        val dm = resources.displayMetrics
+        val seedScale = minOf(dm.widthPixels / 960f, dm.heightPixels / 480f)
+        if (seedScale > 0f) {
+            landscapeCanvasW = dm.widthPixels / seedScale
+            landscapeCanvasH = dm.heightPixels / seedScale
+            landscapeOffsetX = (landscapeCanvasW - 960f) / 2f
+            landscapeOffsetY = (landscapeCanvasH - 480f) / 2f
+        }
         val outer = FrameLayout(this).apply {
             setBackgroundColor(0xFF11172E.toInt())
         }
-        // Responsive: the 960x480 design canvas is scaled by
-        // min(w/960, h/480) and centered (below), so every
-        // element keeps its proportion of the screen at any
-        // resolution/aspect -- nothing clips or overlaps, the
-        // layout just letterboxes. A full-bleed copy of the
-        // background fills those letterbox margins so other
-        // aspect ratios still look intentional.
+        // Full-bleed background copy behind the canvas (the
+        // canvas wallpaper covers the screen now; this only
+        // shows if the window briefly outgrows it).
         val outerBg = ImageView(this).apply {
             setImageResource(R.drawable.lake)
             scaleType = ImageView.ScaleType.CENTER_CROP
@@ -2026,18 +3103,83 @@ class MainActivity : Activity() {
         outer.addView(outerSlideFade, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         outer.addView(outerSlideScrim, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val canvas = FrameLayout(this)
-        outer.addView(canvas, FrameLayout.LayoutParams(960, 480))
+        outer.addView(
+            canvas,
+            FrameLayout.LayoutParams(
+                kotlin.math.ceil(landscapeCanvasW).toInt(),
+                kotlin.math.ceil(landscapeCanvasH).toInt(),
+            ),
+        )
         canvas.pivotX = 0f
         canvas.pivotY = 0f
+        // Views the layout listener re-anchors to the real
+        // edges once the window size is known (assigned below).
+        var contentRef: View? = null
+        var menuRef: List<View> = emptyList()
+        var editBarRef: View? = null
+        var infoBandRef: View? = null
+        var alertPlaceholderRef: View? = null
         outer.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
             val w = r - l
             val h = b - t
             if (w > 0 && h > 0) {
                 val scale = minOf(w / 960f, h / 480f)
+                landscapeCanvasW = w / scale
+                landscapeCanvasH = h / scale
+                landscapeOffsetX = (landscapeCanvasW - 960f) / 2f
+                landscapeOffsetY = (landscapeCanvasH - 480f) / 2f
+                val lp = canvas.layoutParams as FrameLayout.LayoutParams
+                val cw = kotlin.math.ceil(landscapeCanvasW).toInt()
+                val ch = kotlin.math.ceil(landscapeCanvasH).toInt()
+                if (lp.width != cw || lp.height != ch) {
+                    lp.width = cw
+                    lp.height = ch
+                    canvas.layoutParams = lp
+                }
                 canvas.scaleX = scale
                 canvas.scaleY = scale
-                canvas.translationX = (w - 960f * scale) / 2f
-                canvas.translationY = (h - 480f * scale) / 2f
+                canvas.translationX = 0f
+                canvas.translationY = 0f
+                // Center the designed 960x480 content.
+                contentRef?.let { content ->
+                    val clp = content.layoutParams as FrameLayout.LayoutParams
+                    val ox = landscapeOffsetX.toInt()
+                    val oy = landscapeOffsetY.toInt()
+                    if (clp.leftMargin != ox || clp.topMargin != oy) {
+                        clp.leftMargin = ox
+                        clp.topMargin = oy
+                        content.layoutParams = clp
+                    }
+                }
+                // Menu buttons hug the real top-right corner,
+                // not the design area's (layout47 owner report:
+                // they sat below the top letterbox band).
+                for (btn in menuRef) {
+                    btn.translationX = landscapeOffsetX
+                    btn.translationY = -landscapeOffsetY
+                }
+                // Edit bar sits just above the reserved alert
+                // strip at the real bottom edge (layout48: it
+                // used to sink under the strip, buttons hard to
+                // press). Content is centered, so the bar's
+                // designed bottom (464) + offsetY lands on the
+                // strip; lift by the strip height (36) + gap.
+                editBarRef?.translationY = landscapeOffsetY - 44f
+                // Info band (and its edit-mode placeholder)
+                // span the real bottom edge.
+                for (band in listOfNotNull(infoBandRef, alertPlaceholderRef)) {
+                    val blp = band.layoutParams as FrameLayout.LayoutParams
+                    val bw = kotlin.math.ceil(landscapeCanvasW).toInt()
+                    val by = (landscapeCanvasH - 36f).toInt()
+                    if (blp.width != bw || blp.topMargin != by) {
+                        blp.width = bw
+                        blp.topMargin = by
+                        band.layoutParams = blp
+                    }
+                }
+                // A smaller-than-seeded window must not leave a
+                // saved widget position off-screen.
+                clampLandscapeWidgetOffsets()
             }
         }
         canvas.apply {
@@ -2051,23 +3193,23 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.CENTER_CROP
             visibility = View.GONE
         }
-        canvas.place(slideBack, 0, 0, 960, 480)
+        canvas.addView(slideBack, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val slideFront = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             visibility = View.GONE
         }
-        canvas.place(slideFront, 0, 0, 960, 480)
+        canvas.addView(slideFront, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val slideFade = View(context).apply {
             setBackgroundColor(Color.BLACK)
             alpha = 0f
             visibility = View.GONE
         }
-        canvas.place(slideFade, 0, 0, 960, 480)
+        canvas.addView(slideFade, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val slideScrim = View(context).apply {
             setBackgroundColor(SlideshowPolicy.SCRIM_COLOR)
             visibility = View.GONE
         }
-        canvas.place(slideScrim, 0, 0, 960, 480)
+        canvas.addView(slideScrim, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         slideSurfaces = listOf(
             SlideSurface(slideBack, slideFront, slideFade),
             SlideSurface(outerSlideBack, outerSlideFront, outerSlideFade),
@@ -2077,17 +3219,47 @@ class MainActivity : Activity() {
             setImageResource(R.drawable.lake)
             scaleType = ImageView.ScaleType.FIT_XY
             translationX = 55f
+            // layout47: fill the grown canvas with the same
+            // ~7% overscan the old 1094x548 placement had, so
+            // the burn-in drift / walk shift never bares an edge
+            // and no letterbox band shows a different crop.
+            scaleX = 1.15f
+            scaleY = 1.15f
         }
-        canvas.place(lake, -67, -34, 1094, 548)
+        canvas.addView(lake, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         slideLakeViews = listOf(lake, outerBg)
         val shade = View(context).apply {
             background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(0x000A1536, 0x9E0A1536.toInt(), 0xBB0B1639.toInt()))
             alpha = 0f
         }
-        canvas.place(shade, 240, 0, 720, 480)
-        val panel = FrameLayout(context).apply { clipChildren = false }
+        canvas.addView(shade, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        // layout46: the panel intercepts touches only for the
+        // long-press widget free-move (see
+        // landscapePanelIntercept); normal taps pass through to
+        // the widgets as before.
+        val panel = object : FrameLayout(context) {
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean =
+                landscapePanelIntercept(ev)
+
+            override fun onTouchEvent(ev: MotionEvent): Boolean =
+                landscapePanelTouch(ev)
+        }.apply { clipChildren = false }
         canvas.addView(panel, MATCH_PARENT, MATCH_PARENT)
+        // layout47: the designed 960x480 content, centered in
+        // the grown canvas. Widgets dragged past its bounds
+        // draw into the extra space (clipChildren off on both
+        // panel and content); touches there still reach the
+        // panel, which fills the whole canvas.
+        val content = FrameLayout(context).apply { clipChildren = false }
+        panel.addView(
+            content,
+            FrameLayout.LayoutParams(960, 480).apply {
+                leftMargin = landscapeOffsetX.toInt()
+                topMargin = landscapeOffsetY.toInt()
+            },
+        )
+        contentRef = content
         // No brand bar in landscape: just the mic / night /
         // settings icons overlaid at the top-right of the
         // background art, all the same circular button.
@@ -2099,33 +3271,33 @@ class MainActivity : Activity() {
         // layout28: security shield joins the group left of
         // the camera toggle (same 54x54 circle, same gaps).
         val secToggle = buildSecurityToggle(26, 27f) {
-            scheduleLandscapeIconsAutoHide()
+            scheduleMenuAutoHide()
         }
-        panel.place(secToggle, 618, 24, 54, 54)
+        content.place(secToggle, 618, 24, 54, 54)
         val camToggle = buildCameraToggle(26, 27f) {
-            scheduleLandscapeIconsAutoHide()
+            scheduleMenuAutoHide()
         }
-        panel.place(camToggle, 684, 24, 54, 54)
+        content.place(camToggle, 684, 24, 54, 54)
         val micBtn = centeredIconButton(R.drawable.ic_mic, L10n.t("マイクON", "Mic ON"), 26, 27f) {
             EchoMuseRuntime.toggleSoftwareMicMuted()
-            scheduleLandscapeIconsAutoHide()
+            scheduleMenuAutoHide()
         }
         micIcon = micBtn.getChildAt(0) as ImageView
         micState = micBtn
-        panel.place(micState, 750, 24, 54, 54)
+        content.place(micState, 750, 24, 54, 54)
         val nightBtn = centeredIconButton(R.drawable.ic_moon, L10n.t("夜間モード", "Night mode"), 26, 27f) {
             EchoMuseRuntime.toggleNightDim()
-            scheduleLandscapeIconsAutoHide()
+            scheduleMenuAutoHide()
         }
         nightIcon = nightBtn.getChildAt(0) as ImageView
         standbyNightBtn = nightBtn
-        panel.place(standbyNightBtn, 816, 24, 54, 54)
+        content.place(standbyNightBtn, 816, 24, 54, 54)
         val gear = centeredIconButton(R.drawable.ic_gear, L10n.t("設定", "Settings"), 26, 27f) {
             walk.stop()
             renderSettings(EchoMuseRuntime.state.value)
             settingsOverlay.visibility = View.VISIBLE
         }
-        panel.place(gear, 882, 24, 54, 54)
+        content.place(gear, 882, 24, 54, 54)
         val clock = FrameLayout(context).apply {
             clipChildren = false
             clockTextView = label("", 100).apply {
@@ -2136,14 +3308,11 @@ class MainActivity : Activity() {
             place(clockTextView, 0, 0, 330, 118)
             dateTextView = label("", 25).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
             place(dateTextView, 4, 118, 330, 38)
-            pinnedNoticeView = label("", 17).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
-            place(pinnedNoticeView, 4, 158, 330, 32)
+            pinnedNoticeView = label("", 17).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL; setTextColor(0xFFFF949A.toInt()) }
             // v7: "next 2 hours" precipitation panel, between the clock
             // block and the talk button. A child of the clock group so it
             // follows the burn-in walk swap.
             precipPanel = FrameLayout(context).apply {
-                background = roundedBg(0x730A1536, 16f)
-                visibility = View.GONE
                 addView(label(L10n.t("これから2時間", "Next 2 hours"), 15, true).apply {
                     setTextColor(0xFF7DE8D4.toInt())
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
@@ -2153,7 +3322,7 @@ class MainActivity : Activity() {
                 }
                 addView(precipTextView, FrameLayout.LayoutParams(298, 32).apply { leftMargin = 16; topMargin = 27 })
             }
-            place(precipPanel, 0, 206, 330, 70)
+
             // "What day is today": a heading plus three item
             // lines in the open space to the right of the date
             // line. The block starts at x=276: measured on the
@@ -2167,12 +3336,43 @@ class MainActivity : Activity() {
             // vertically it ends at y=210, just above the
             // precipitation panel at y=214. A child of the clock
             // group, so the burn-in walk carries it with the
-            // clock. Hidden until anniversary data arrives.
+            // clock. layout38: shown with a loading line until
+            // anniversary data arrives (see renderAnniversaries).
             // (annivBlock itself is built on the panel's center
             // column below, not in the clock group.)
         }
         clockGroup = clock
-        panel.place(clock, 24, 24, 330, 290)
+        content.place(clock, 24, 24, 330, 190)
+        val stickyRows = uiPrefs().getInt("sticky_rows", 3).coerceIn(1, 8)
+        val sticky = FrameLayout(context).apply {
+            background = roundedBg(
+                0x730A1536, 16f,
+            )
+            addView(
+                label(L10n.t("付箋", "Sticky"), 15, true).apply {
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setTextColor(0xFF7DE8D4.toInt())
+                },
+                FrameLayout.LayoutParams(298, 24).apply {
+                    leftMargin = 16; topMargin = 6
+                },
+            )
+            pinnedNoticeView.setTextColor(stickyTextColor())
+            val scroll = ScrollView(context).apply {
+                isVerticalScrollBarEnabled = false
+                addView(pinnedNoticeView, FrameLayout.LayoutParams(298, WRAP_CONTENT))
+            }
+            addView(
+                scroll,
+                FrameLayout.LayoutParams(298, 24 * stickyRows).apply {
+                    leftMargin = 16; topMargin = 32
+                },
+            )
+            startStickyAutoScroll(scroll)
+        }
+        stickyWidget = sticky
+        content.place(sticky, 24, 182, 330, 40 + 24 * stickyRows)
+        content.place(precipPanel, 24, 230, 330, 70)
         clock.pivotY = 82f
         clock.pivotX = 172f
 
@@ -2201,6 +3401,11 @@ class MainActivity : Activity() {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             isSingleLine = true
             includeFontPadding = true
+            // layout44: shrink a touch instead of clipping when
+            // both temperatures are two-digit / sub-zero.
+            setAutoSizeTextTypeUniformWithConfiguration(
+                14, 18, 1, TypedValue.COMPLEX_UNIT_PX,
+            )
         }
         weatherCard.place(todayTempMaxText, 68, 66, 196, 26)
         val weatherDivider = View(context).apply { setBackgroundColor(0x21FFFFFF) }
@@ -2224,9 +3429,9 @@ class MainActivity : Activity() {
             includeFontPadding = true
         }
         weatherCard.place(tomorrowTempsText, 100, 130, 164, 24)
-        panel.place(weatherCard, 344, 24, 278, 168)
+        content.place(weatherCard, 344, 24, 278, 168)
         annivBlock = FrameLayout(context).apply {
-            background = roundedBg(0x590A1536, 16f)
+            background = roundedBg(0x730A1536, 16f)
             visibility = View.GONE
             clipChildren = true
         }
@@ -2235,19 +3440,25 @@ class MainActivity : Activity() {
         annivLines = emptyList()
         annivTextSizePx = 16f
         annivItemGapPx = 10
-        annivBlock.place(makeAnnivScroll(), 14, 34, 570, 114)
+        annivBlock.place(makeAnnivScroll(), 14, 34, 570, 38 * annivRows())
         // Wide by default: stretched left under the clock.
         // layoutLandscapeAnniv narrows it to the center column
         // while the precipitation panel is showing there.
         annivLandscape = true
         annivWide = null
-        panel.place(annivBlock, 24, 208, 598, 154)
+        content.place(annivBlock, 24, 208, 598, 40 + 38 * annivRows())
         layoutLandscapeAnniv(wide = true)
         val portrait = FrameLayout(context).apply {
             clipChildren = false
         }
         standbyPortrait = portrait
-        panel.place(portrait, 640, 24, 320, 340)
+        // layout47: initial frame height is the smaller
+        // (calendar-shown) 244 so a saved offset clamps against
+        // it first; applyLandscapeCalendarLayout then grows it
+        // to 320 when the card is hidden and re-clamps. The
+        // other order would pull a bottom-placed avatar up on
+        // every rebuild and the offset would drift.
+        content.place(portrait, 640, 24, 320, 244)
         // The faint disc behind the avatar. It used to be the
         // portrait group's own background, which could not follow
         // when the calendar card shrinks the avatar (v9.2.1 bug:
@@ -2262,14 +3473,31 @@ class MainActivity : Activity() {
         portrait.place(rim, 15, 23, 289, 289)
         standbyPrimaryCard = object : FrameLayout(context) {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-                if (event.actionMasked == MotionEvent.ACTION_DOWN &&
-                    kotlin.math.hypot(event.x - width / 2f, event.y - height / 2f) > width / 2f) return false
+                // layout45: only the disc's inside starts a call.
+                // Down outside the circle falls through to the
+                // empty-area menu toggle; releasing outside the
+                // circle (still inside the square bounds, e.g.
+                // a corner) cancels instead of clicking.
+                val outside = kotlin.math.hypot(
+                    event.x - width / 2f, event.y - height / 2f,
+                ) > width / 2f
+                if (outside && event.actionMasked == MotionEvent.ACTION_DOWN) return false
+                if (outside && event.actionMasked == MotionEvent.ACTION_UP) {
+                    val cancel = MotionEvent.obtain(event)
+                    cancel.action = MotionEvent.ACTION_CANCEL
+                    super.dispatchTouchEvent(cancel)
+                    cancel.recycle()
+                    return true
+                }
                 return super.dispatchTouchEvent(event)
             }
         }.apply {
             background = roundedBg(Color.WHITE, 141f)
             outlineProvider = roundedOutline(141f)
             clipToOutline = true
+            // layout48: keep the avatar image/video inside the
+            // disc; it spilled below the edit-mode frame.
+            clipChildren = true
             contentDescription = L10n.t("Muse と話す", "Talk to Muse")
         }
         portrait.place(standbyPrimaryCard, 19, 27, 282, 282)
@@ -2309,10 +3537,15 @@ class MainActivity : Activity() {
         }
         // Bottom strip across center+right, clear of the talk
         // button (left) and the destination plate (above it).
-        panel.place(weeklyPanel, 344, 370, 596, 102)
+        content.place(weeklyPanel, 344, 370, 596, 102)
         // Calendar card between the avatar and the weekly panel.
-        // A child of the portrait group, so the burn-in walk
-        // carries it together with the avatar. Hidden (and the
+        // layout47: a panel-level widget of its own (it used to
+        // be a child of the portrait group, so free-move dragged
+        // avatar + calendar together; the owner wants them
+        // separate, with only the nameplate following the
+        // avatar). Its designed spot is unchanged: panel
+        // (640,268), exactly where group (0,244) used to put it.
+        // Hidden (and the
         // avatar at full size, exactly as layout13) until a feed
         // state worth showing arrives;
         // updateLandscapeCalendarCard owns its geometry: shown,
@@ -2320,7 +3553,7 @@ class MainActivity : Activity() {
         // the freed space under it (see
         // applyLandscapeCalendarLayout for the coordinates).
         landscapeCalCard = FrameLayout(context).apply {
-            background = roundedBg(0xF21A2138.toInt(), 18f, 0xFF343E5C.toInt(), 2)
+            background = roundedBg(0x730A1536, 16f)
             clipChildren = true
             visibility = View.GONE
             val calTitle = label(L10n.t("予定", "Schedule"), 15).apply {
@@ -2359,7 +3592,7 @@ class MainActivity : Activity() {
             landscapeCalFade = View(context).apply {
                 background = GradientDrawable(
                     GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(0x001A2138, 0xF21A2138.toInt()),
+                    intArrayOf(0x000A1536, 0x730A1536),
                 )
                 visibility = View.GONE
             }
@@ -2368,12 +3601,15 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams(268, 22).apply { leftMargin = 16; topMargin = 68 },
             )
         }
-        portrait.place(landscapeCalCard, 0, 244, 300, 94)
+        // Initial height 66 (the info-band height) for the
+        // same clamp-order reason as the avatar frame above;
+        // applyLandscapeCalendarLayout sets the real height.
+        content.place(landscapeCalCard, 640, 268, 300, 66)
         // Destination chat nameplate: a small pill straddling the
         // avatar disc's bottom edge, so which chat voice calls
         // land in reads at a glance. A child of the portrait
-        // group (added last, so it draws on top), it follows the
-        // burn-in walk with the avatar; the calendar-shrink
+        // group (added last, so it draws on top), it moves with
+        // the avatar widget (layout47); the calendar-shrink
         // layout re-straddles it on the smaller disc.
         destPlateCenterX = 160
         destPlateBottomY = 323
@@ -2402,39 +3638,361 @@ class MainActivity : Activity() {
             // which measures the text and scales the size down
             // (autosize here was undone by renderStandby's
             // setTextSize call, so the label ellipsized instead).
-            setOnClickListener { standbyPrimaryCard.performClick() }
+            setOnClickListener { standbyPrimaryAction.invoke() }
         }
-        panel.place(talk, 24, 398, 300, 58)
+        content.place(talk, 24, 398, 300, 58)
         secToggle.bringToFront()
         camToggle.bringToFront()
         micState.bringToFront()
         standbyNightBtn.bringToFront()
         gear.bringToFront()
-        // layout21: the icon buttons start hidden; tapping
-        // an empty part of the standby screen toggles them. The
-        // click listener sits on the outermost frame, so it only
-        // fires when no child consumed the tap -- the talk
-        // button, avatar disc, calendar day tabs and the buttons
-        // themselves keep their own actions, and while the
-        // settings overlay is up it covers this frame entirely.
-        // The buttons stay in front of the (now larger) avatar
-        // when shown, per bringToFront above.
-        landscapeIconBtns = listOf(secToggle, camToggle, micState, standbyNightBtn, gear)
-        landscapeIconsShown = false
-        for (btn in landscapeIconBtns) {
-            btn.alpha = 0f
-            btn.visibility = View.INVISIBLE
+        // layout46/47: movable landscape widgets, topmost first
+        // for hit-testing. The avatar group carries only the
+        // nameplate; the calendar card is its own widget
+        // (layout47, listed ahead of the avatar so it wins
+        // hit-testing where the two overlap). The clock group
+        // carries the precipitation panel. The top menu buttons
+        // and the info band stay fixed. Saved offsets are
+        // translations over the designed positions; a layout46
+        // save has no "calendar" entry, so the card starts at
+        // its designed spot while the old group offset stays
+        // with the avatar.
+        newsTicker = makeTicker(17).apply {
+            text = L10n.t("ニュース取得中…", "Loading news…")
         }
+        content.place(newsTicker!!, 24, 404, 912, 34)
+        stockTicker = makeTicker(17).apply {
+            text = L10n.t("株価取得中…", "Loading stocks…")
+        }
+        content.place(stockTicker!!, 24, 442, 912, 34)
+        refreshTickers()
+        chartViews.clear()
+        listOf("chart1", "chart2", "chart3").forEachIndexed { i, id ->
+            val cv = ChartView(this@MainActivity).apply {
+                background = roundedBg(0x730A1536, 16f)
+            }
+            chartViews[id] = cv
+            content.place(cv, 24 + i * 310, 250, 300, 140)
+        }
+        refreshCharts()
+        landscapeWidgets = listOf(
+            "talk" to talk,
+            "calendar" to landscapeCalCard,
+            "weekly" to weeklyPanel,
+            "avatar" to portrait,
+            "anniv" to annivBlock,
+            "weather" to weatherCard,
+            "clock" to clock,
+            "precip" to precipPanel,
+            "sticky" to (stickyWidget ?: precipPanel),
+            "news" to (newsTicker ?: precipPanel),
+            "stock" to (stockTicker ?: precipPanel),
+            "chart1" to (chartViews["chart1"] ?: precipPanel),
+            "chart2" to (chartViews["chart2"] ?: precipPanel),
+            "chart3" to (chartViews["chart3"] ?: precipPanel),
+        )
+        landscapeWidgetOriginalBg =
+            landscapeWidgets.associate { (id, view) -> id to view.background }
+        applyLandscapeWidgetColors()
+        applyLandscapeWidgetScales()
+        applyLandscapeWidgetOffsets()
+        // layout60: two rows -- move/reset/done, then a size
+        // slider for the selected widget (50-200%).
+        val editBar = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = roundedBg(0xE61B2342.toInt(), 30f, 0x2BFFFFFF, 1)
+            setPadding(18, 8, 18, 8)
+        }
+        val editRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        editBar.addView(editRow, LinearLayout.LayoutParams(MATCH_PARENT, 44))
+        editRow.addView(
+            label(L10n.t("ドラッグで移動", "Drag to move"), 17).apply {
+                setTextColor(0xFFB4C1DF.toInt())
+                var downX = 0f
+                var downY = 0f
+                var startTx = 0f
+                var startTy = 0f
+                setOnTouchListener { _, ev ->
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downX = ev.rawX
+                            downY = ev.rawY
+                            startTx = editBar.translationX
+                            startTy = editBar.translationY
+                            true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val scale =
+                                resources.displayMetrics.widthPixels / 960f
+                            editBar.translationX =
+                                startTx + (ev.rawX - downX) / scale
+                            editBar.translationY =
+                                startTy + (ev.rawY - downY) / scale
+                            true
+                        }
+                        else -> true
+                    }
+                }
+            },
+            LinearLayout.LayoutParams(150, 44),
+        )
+        fun editBarButton(text: String, width: Int, action: () -> Unit) =
+            label(text, 20, true).apply {
+                background = roundedBg(0x20FFFFFF, 22f)
+                isClickable = true
+                setOnClickListener { action() }
+            }.also {
+                editRow.addView(
+                    it,
+                    LinearLayout.LayoutParams(width, 44)
+                        .apply { marginStart = 12 },
+                )
+            }
+        editBarButton(L10n.t("デフォルトに戻す", "Reset to default"), 196) {
+            AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L10n.t("デフォルトに戻す？", "Reset to default?"))
+                .setMessage(
+                    L10n.t(
+                        "配置・大きさ・色を全部戻すよ。",
+                        "Position, size and colours all reset.",
+                    ),
+                )
+                .setPositiveButton(L10n.t("戻す", "Reset")) { _, _ ->
+                    resetLandscapeWidgetOffsets()
+                    selectLandscapeWidget(landscapeSelectedId)
+                }
+                .setNegativeButton(L10n.t("やめる", "Cancel"), null)
+                .show()
+        }
+        editBarButton(L10n.t("完了", "Done"), 104) {
+            exitLandscapeEditMode()
+        }
+        val scaleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        editBar.addView(scaleRow, LinearLayout.LayoutParams(MATCH_PARENT, 44))
+        val scaleLabel = label(L10n.t("大きさ", "Size"), 17).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+        }
+        landscapeScaleLabel = scaleLabel
+        scaleRow.addView(scaleLabel, LinearLayout.LayoutParams(190, 44))
+        val scaleBar = android.widget.SeekBar(context).apply {
+            max = 150
+            progress = 50
+            setOnSeekBarChangeListener(
+                object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(
+                        bar: android.widget.SeekBar?,
+                        progress: Int,
+                        fromUser: Boolean,
+                    ) {
+                        if (!fromUser) return
+                        val id = landscapeSelectedId ?: return
+                        val view = landscapeWidgets
+                            .firstOrNull { it.first == id }?.second ?: return
+                        val s = (progress + 50) / 100f
+                        view.scaleX = s
+                        view.scaleY = s
+                        val (tx, ty) = clampLandscapeOffset(
+                            view, view.translationX, view.translationY,
+                        )
+                        view.translationX = tx
+                        view.translationY = ty
+                        scaleLabel.text = L10n.t(
+                            "${landscapeWidgetName(id)} ${progress + 50}%",
+                            "${landscapeWidgetName(id)} ${progress + 50}%",
+                        )
+                    }
+
+                    override fun onStartTrackingTouch(
+                        bar: android.widget.SeekBar?,
+                    ) = Unit
+
+                    override fun onStopTrackingTouch(
+                        bar: android.widget.SeekBar?,
+                    ) {
+                        saveLandscapeWidgetScales()
+                        saveLandscapeWidgetOffsets()
+                    }
+                },
+            )
+        }
+        landscapeScaleBar = scaleBar
+        scaleRow.addView(
+            scaleBar,
+            LinearLayout.LayoutParams(0, 44, 1f),
+        )
+        // layout61: background colour palette + opacity for
+        // the selected widget.
+        val colorRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        editBar.addView(colorRow, LinearLayout.LayoutParams(MATCH_PARENT, 44))
+        colorRow.addView(
+            label(L10n.t("背景", "Bg"), 17).apply {
+                setTextColor(0xFFB4C1DF.toInt())
+            },
+            LinearLayout.LayoutParams(52, 44),
+        )
+        fun swatch(rgb: Int?) {
+            val dot = label(if (rgb == null) "✕" else "", 16, true).apply {
+                // layout62: swatches need full alpha or they
+                // render transparent (rgb has no alpha byte).
+                background = roundedBg(
+                    if (rgb == null) 0x33FFFFFF
+                    else (0xFF shl 24) or rgb,
+                    17f, 0x59FFFFFF, 1,
+                )
+                isClickable = true
+                setOnClickListener {
+                    val id = landscapeSelectedId ?: return@setOnClickListener
+                    val view = landscapeWidgets
+                        .firstOrNull { it.first == id }?.second
+                        ?: return@setOnClickListener
+                    if (rgb == null) {
+                        landscapeWidgetColors.remove(id)
+                    } else {
+                        val alpha = landscapeWidgetColors[id]
+                            ?.let { android.graphics.Color.alpha(it) } ?: 0x73
+                        landscapeWidgetColors[id] =
+                            (alpha shl 24) or (rgb and 0xFFFFFF)
+                    }
+                    applyLandscapeWidgetColor(id, view)
+                    saveLandscapeWidgetColors()
+                }
+            }
+            colorRow.addView(
+                dot,
+                LinearLayout.LayoutParams(40, 40)
+                    .apply { marginStart = 6 },
+            )
+        }
+        swatch(null)
+        for (rgb in listOf(
+            0xFFFFFF, 0x000000, 0x0A1536, 0xF472B6,
+            0x3DD598, 0x38BDF8, 0xF59E0B, 0xEF4444,
+        )) {
+            swatch(rgb)
+        }
+        val opacityBar = android.widget.SeekBar(context).apply {
+            max = 255
+            progress = 0x73
+            setOnSeekBarChangeListener(
+                object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(
+                        bar: android.widget.SeekBar?,
+                        progress: Int,
+                        fromUser: Boolean,
+                    ) {
+                        if (!fromUser) return
+                        val id = landscapeSelectedId ?: return
+                        val view = landscapeWidgets
+                            .firstOrNull { it.first == id }?.second ?: return
+                        val rgb = landscapeWidgetColors[id]
+                            ?.and(0xFFFFFF) ?: 0x0A1536
+                        landscapeWidgetColors[id] = (progress shl 24) or rgb
+                        applyLandscapeWidgetColor(id, view)
+                    }
+
+                    override fun onStartTrackingTouch(
+                        bar: android.widget.SeekBar?,
+                    ) = Unit
+
+                    override fun onStopTrackingTouch(
+                        bar: android.widget.SeekBar?,
+                    ) {
+                        saveLandscapeWidgetColors()
+                    }
+                },
+            )
+        }
+        landscapeOpacityBar = opacityBar
+        val opacityRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        editBar.addView(opacityRow, LinearLayout.LayoutParams(MATCH_PARENT, 44))
+        opacityRow.addView(
+            label(L10n.t("濃さ", "Opacity"), 17).apply {
+                setTextColor(0xFFB4C1DF.toInt())
+            },
+            LinearLayout.LayoutParams(52, 44),
+        )
+        opacityRow.addView(
+            opacityBar,
+            LinearLayout.LayoutParams(0, 44, 1f),
+        )
+        landscapeEditBar = editBar
+        editBarRef = editBar
+        // layout47: shifted right (220 -> 340) so the bar no
+        // longer covers the talk pill at its designed spot
+        // (24..324); the pill stays fully visible and grabbable
+        // in edit mode. It still overlays the weekly strip,
+        // whose top and right end stay exposed.
+        content.place(editBar, 340, 272, 520, 192)
+        // layout21/44: tapping an empty part of the standby
+        // screen toggles the top-right icon group; with menu
+        // auto-hide on (default) it also hides itself after 4s,
+        // and it shows briefly whenever this layout is built
+        // (startup / rotation) so the way into settings is
+        // visible first. The click listener sits on the
+        // outermost frame, so it only fires when no child
+        // consumed the tap -- the talk button, avatar disc,
+        // calendar day tabs and the buttons themselves keep
+        // their own actions, and while the settings overlay is
+        // up it covers this frame entirely. The buttons stay in
+        // front of the (now larger) avatar when shown, per
+        // bringToFront above.
+        menuBarViews = listOf(secToggle, camToggle, micState, standbyNightBtn, gear)
+        menuRef = menuBarViews
         outer.setOnClickListener {
-            setLandscapeIconsShown(!landscapeIconsShown)
+            if (menuAutoHideEnabled()) setMenuShown(!menuShown)
+            else setMenuShown(true)
         }
+        showMenuBriefly()
         // layout24: no side-swap walk in landscape (see
         // StandbyMotion.swapEnabled); the +-4px drift stays.
         walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, micState, camToggle, secToggle), swapEnabled = false)
         // Bottom info band (weather advisories/warnings marquee),
         // fixed outside the moving panel. Hidden unless there is info.
         infoBand = InfoBandView(context)
-        canvas.place(infoBand, 0, 444, 960, 36)
+        infoBandRef = infoBand
+        canvas.place(
+            infoBand, 0, (landscapeCanvasH - 36f).toInt(),
+            kotlin.math.ceil(landscapeCanvasW).toInt(), 36,
+        )
+        // layout47: edit-mode placeholder for the reserved
+        // alert strip. The label sits at the left end, clear
+        // of the centered edit bar, so both stay readable.
+        val alertPlaceholder = FrameLayout(context).apply {
+            background = roundedBg(0x33F59E0B, 0f, 0x8CF59E0B.toInt(), 2)
+            visibility = View.GONE
+            addView(
+                label(L10n.t("警報が出る場所", "Alert area"), 17, true).apply {
+                    setTextColor(0xFFFFD28A.toInt())
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                },
+                FrameLayout.LayoutParams(220, 36).apply { leftMargin = 24 },
+            )
+        }
+        landscapeAlertPlaceholder = alertPlaceholder
+        alertPlaceholderRef = alertPlaceholder
+        canvas.place(
+            alertPlaceholder, 0, (landscapeCanvasH - 36f).toInt(),
+            kotlin.math.ceil(landscapeCanvasW).toInt(), 36,
+        )
+        // layout48: the alert strip is the bottom layer --
+        // widgets and the edit bar draw over it, never under.
+        // It was added after the content, so move it just
+        // below the content in the canvas child order.
+        canvas.removeView(alertPlaceholder)
+        canvas.addView(alertPlaceholder, canvas.indexOfChild(content))
         }
         return outer
     }
@@ -2452,14 +4010,43 @@ class MainActivity : Activity() {
         val dm = resources.displayMetrics
         val u = dm.widthPixels / 1080f
         fun px(v: Int): Int = (v * u).toInt()
-        val cardBg = 0xE61B2342.toInt()
+        val cardBg = 0x730A1536
         val root = FrameLayout(this)
         // Custom wallpaper lives only inside the hero card
         // (added below), the same range as the default lake
         // art; everything else keeps the plain dark
         // background (layout17, owner request).
-        val stack = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(stack, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        // layout44: the stack intercepts touches only for the
+        // long-press widget reorder (see portraitStackIntercept);
+        // normal taps pass through to the widgets as before.
+        val stack = object : LinearLayout(this) {
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean =
+                portraitStackIntercept(ev)
+
+            override fun onTouchEvent(ev: MotionEvent): Boolean =
+                portraitStackTouch(ev)
+        }.apply { orientation = LinearLayout.VERTICAL }
+        portraitStack = stack
+        portraitUnit = u
+        reorderMode = false
+        dragView = null
+        pendingReorderView = null
+        // layout42: the stack gets a fixed design height taller
+        // than any screen instead of MATCH_PARENT. With
+        // MATCH_PARENT, LinearLayout's measure pass truncates the
+        // later cards to the remaining space on a wide-aspect
+        // tablet (weekly temps clipped, calendar squeezed to
+        // nothing) BEFORE fitPortraitStack's scale transform
+        // runs, and scaling cannot restore what layout already
+        // cut -- the stack just shrank with a big empty band
+        // under it and the calendar still missing (layout41
+        // tablet photo). Laying out at full design height lets
+        // every card keep its fixed height; the fit scale then
+        // shrinks the whole thing into the screen. 3000 design
+        // units covers every card at once (header, hero,
+        // anniversaries, talk, warning band, weather+precip,
+        // weekly, 6-row calendar, padding ~= 2720).
+        root.addView(stack, FrameLayout.LayoutParams(MATCH_PARENT, px(7000)))
         stack.setPadding(px(40), px(30), px(40), px(40))
         fun addToStack(view: View, heightPx: Int, bottomPx: Int) {
             view.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, heightPx)
@@ -2506,6 +4093,9 @@ class MainActivity : Activity() {
         }
         header.addView(gearBtn, LinearLayout.LayoutParams(px(96), px(96)))
         addToStack(header, px(110), px(24))
+        // layout44: the header bar is the portrait top menu
+        // (brand + icons) for the auto-hide behaviour.
+        menuBarViews = listOf(header)
 
         // Hero card: lake background, big clock, avatar circle.
         val hero = FrameLayout(this).apply {
@@ -2564,7 +4154,9 @@ class MainActivity : Activity() {
             setTextColor(0xFFD4DAEF.toInt())
         }
         hero.place(heroCityText, px(52), px(330), px(560), px(56))
+        stickyWidget = null
         pinnedNoticeView = label("", px(30)).apply {
+            setTextColor(Color.WHITE)
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             setTextColor(0xFFFF949A.toInt())
         }
@@ -2582,14 +4174,20 @@ class MainActivity : Activity() {
         avatarFrame.place(rim, 0, 0, px(330), px(330))
         standbyPrimaryCard = object : FrameLayout(this) {
             override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-                // Same circular touch guard as the landscape card:
-                // touches outside the disc fall through to the
-                // burn-in walk (unused on the phone) instead of
-                // starting a call.
-                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-                    val dx = ev.x - width / 2f
-                    val dy = ev.y - height / 2f
-                    if (kotlin.math.hypot(dx, dy) > width / 2f) return false
+                // Same circular touch guard as the landscape card
+                // (layout45): down outside the disc falls through
+                // instead of starting a call, and releasing
+                // outside the circle cancels instead of clicking.
+                val outside = kotlin.math.hypot(
+                    ev.x - width / 2f, ev.y - height / 2f,
+                ) > width / 2f
+                if (outside && ev.actionMasked == MotionEvent.ACTION_DOWN) return false
+                if (outside && ev.actionMasked == MotionEvent.ACTION_UP) {
+                    val cancel = MotionEvent.obtain(ev)
+                    cancel.action = MotionEvent.ACTION_CANCEL
+                    super.dispatchTouchEvent(cancel)
+                    cancel.recycle()
+                    return true
                 }
                 return super.dispatchTouchEvent(ev)
             }
@@ -2637,31 +4235,38 @@ class MainActivity : Activity() {
 
         // "What day is today": a heading plus three anniversary
         // lines directly above the talk button. A plain stack
-        // item (no card background), so with no data it
-        // collapses out of the stack entirely and the layout is
-        // exactly as before.
-        annivBlock = FrameLayout(this).apply { visibility = View.GONE }
+        // item (no card background). layout38: with no data yet
+        // it keeps its stack slot and shows a loading line
+        // instead of collapsing out (see renderAnniversaries).
+        annivBlock = FrameLayout(this).apply { visibility = View.GONE; background = roundedBg(0x730A1536, px(42).toFloat(), 0x2BFFFFFF, 1) }
         annivLandscape = false
         annivWide = null
         annivHeading = makeAnnivLabel(px(30))
-        annivBlock.place(annivHeading, px(8), 0, px(984), px(44))
+        annivBlock.place(annivHeading, px(40), px(20), px(920), px(44))
         annivLines = emptyList()
         annivTextSizePx = px(34).toFloat()
         annivItemGapPx = px(18)
-        annivBlock.place(makeAnnivScroll(), px(8), px(48), px(984), px(244))
-        addToStack(annivBlock, px(300), px(24))
+        annivBlock.place(makeAnnivScroll(), px(40), px(68), px(920), px(82) * annivRows())
+        // layout41: fade the scroll body's top/bottom edges so a
+        // line crossing the edge mid-crawl melts out instead of
+        // resting half-sliced (seen on the tablet). Portrait
+        // only; the landscape block keeps its exact look.
+        annivScrollView.isVerticalFadingEdgeEnabled = true
+        annivScrollView.setFadingEdgeLength(px(40))
+        addToStack(annivBlock, px(88) + px(82) * annivRows(), px(24))
 
         // Talk button (full-width pill; renderStandby styles it).
         talkTextPx = px(54)
         talk = label("", px(54), true).apply {
-            setTextColor(ink)
+            // layout43: white on the frosted pill, like landscape.
+            setTextColor(Color.WHITE)
             isSingleLine = true
             ellipsize = android.text.TextUtils.TruncateAt.END
             includeFontPadding = false
             setAutoSizeTextTypeUniformWithConfiguration(
                 px(30), px(54), 1, TypedValue.COMPLEX_UNIT_PX,
             )
-            setOnClickListener { standbyPrimaryCard.performClick() }
+            setOnClickListener { standbyPrimaryAction.invoke() }
         }
         addToStack(talk, px(124), px(30))
 
@@ -2673,12 +4278,49 @@ class MainActivity : Activity() {
 
         // Warning card: the shared InfoBandView, shown as a static
         // rounded card by restartBand's portrait branch.
+        // layout47: fixed at the very bottom of the screen (root
+        // overlay, like the landscape band), not a stack widget
+        // -- it used to sit mid-stack and was reorderable.
+        // fitPortraitStack reserves its height while visible so
+        // the stack still fits one screen above it.
         infoBand = InfoBandView(this)
         infoBand.label.isSingleLine = false
         infoBand.label.gravity = Gravity.CENTER
         infoBand.label.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(40).toFloat())
         infoBand.visibility = View.GONE
-        addToStack(infoBand, px(132), px(30))
+        root.addView(
+            infoBand,
+            FrameLayout.LayoutParams(MATCH_PARENT, px(132)).apply {
+                gravity = Gravity.BOTTOM
+                leftMargin = px(40)
+                rightMargin = px(40)
+                bottomMargin = px(30)
+            },
+        )
+        // layout47: reorder-mode placeholder for the reserved
+        // alert strip (same geometry as the band itself).
+        val alertPlaceholder = FrameLayout(this).apply {
+            background = roundedBg(
+                0x33F59E0B, px(36).toFloat(), 0x8CF59E0B.toInt(), px(3),
+            )
+            visibility = View.GONE
+            addView(
+                label(L10n.t("警報が出る場所", "Alert area"), px(40), true).apply {
+                    setTextColor(0xFFFFD28A.toInt())
+                },
+                FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT),
+            )
+        }
+        portraitAlertPlaceholder = alertPlaceholder
+        root.addView(
+            alertPlaceholder,
+            FrameLayout.LayoutParams(MATCH_PARENT, px(132)).apply {
+                gravity = Gravity.BOTTOM
+                leftMargin = px(40)
+                rightMargin = px(40)
+                bottomMargin = px(30)
+            },
+        )
 
         // Today's weather card (precipitation panel lives inside).
         weatherCard = FrameLayout(this).apply {
@@ -2707,20 +4349,33 @@ class MainActivity : Activity() {
             includeFontPadding = true
         }
         weatherCard.place(todayCondText, px(180), px(92), px(430), px(120))
+        // layout44: the max/min boxes keep a 32-unit gap between
+        // them and each text auto-shrinks to its own box. Before,
+        // the min box (165 wide) was narrower than its text at
+        // px(48), so "最低 11°" spilled left and its 最 touched
+        // the max temperature's ° ("最高 11°最低 11°" on both
+        // phone and tablet photos). Two-digit and sub-zero
+        // values now shrink slightly instead of overlapping.
         todayTempMaxText = label("", px(48), true).apply {
             setTextColor(0xFFFFAB91.toInt())
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
             isSingleLine = true
             includeFontPadding = true
+            setAutoSizeTextTypeUniformWithConfiguration(
+                px(32), px(48), 1, TypedValue.COMPLEX_UNIT_PX,
+            )
         }
-        weatherCard.place(todayTempMaxText, px(595), px(92), px(200), px(120))
+        weatherCard.place(todayTempMaxText, px(555), px(92), px(195), px(120))
         todayTempMinText = label("", px(48), true).apply {
             setTextColor(0xFF8ECBFF.toInt())
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
             isSingleLine = true
             includeFontPadding = true
+            setAutoSizeTextTypeUniformWithConfiguration(
+                px(32), px(48), 1, TypedValue.COMPLEX_UNIT_PX,
+            )
         }
-        weatherCard.place(todayTempMinText, px(800), px(92), px(165), px(120))
+        weatherCard.place(todayTempMinText, px(782), px(92), px(183), px(120))
         val divider = View(this).apply { setBackgroundColor(0x21FFFFFF) }
         weatherCard.tag = divider
         weatherCard.place(divider, px(40), px(236), px(920), px(2))
@@ -2766,7 +4421,12 @@ class MainActivity : Activity() {
 
         // Calendar card (ICS). Hidden — frame and all — while no
         // feed is configured; updateCalendarCard rebuilds the rows
-        // (events / 今日の予定無し / 取得失敗) and resizes the card.
+        // (events / 今日の予定無し / 取得失敗). layout43: the card
+        // height is fixed at exactly 3 rows whatever the count
+        // (0 events keep the 3-row frame with a 予定無し note;
+        // more than 3 crawl inside the viewport), so the stack
+        // fit scale no longer jumps with the event count and a
+        // busy day cannot shrink the whole screen.
         calendarCard = FrameLayout(this).apply {
             background = roundedBg(cardBg, px(42).toFloat(), 0x2BFFFFFF, 1)
             visibility = View.GONE
@@ -2789,21 +4449,352 @@ class MainActivity : Activity() {
             setOnClickListener { selectCalTab(1) }
         }
         calendarCard.place(portraitCalTabTomorrow, px(800), px(26), px(170), px(48))
-        calendarRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        portraitCalRowH = px(64)
+        calendarViewport = FrameLayout(this).apply { clipChildren = true }
         calendarCard.addView(
-            calendarRows,
-            FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            calendarViewport,
+            FrameLayout.LayoutParams(MATCH_PARENT, calRows() * portraitCalRowH).apply {
                 leftMargin = px(40)
                 topMargin = px(86)
                 rightMargin = px(40)
             },
         )
-        addToStack(calendarCard, px(120), px(30))
+        calendarRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        calendarViewport.addView(
+            calendarRows,
+            FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+        )
+        // Edge fades so a row crossing the viewport edge mid-crawl
+        // melts out instead of resting half-sliced. Shown only
+        // while the rows overflow (see restartPortraitCalScroll);
+        // the top fade's alpha follows the crawl offset so the
+        // first rows read clean at rest.
+        calendarFadeTop = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xFF1B2342.toInt(), 0x001B2342),
+            )
+            visibility = View.GONE
+        }
+        calendarCard.addView(
+            calendarFadeTop,
+            FrameLayout.LayoutParams(MATCH_PARENT, px(28)).apply {
+                leftMargin = px(40)
+                topMargin = px(86)
+                rightMargin = px(40)
+            },
+        )
+        calendarFadeBottom = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0x001B2342, 0xFF1B2342.toInt()),
+            )
+            visibility = View.GONE
+        }
+        calendarCard.addView(
+            calendarFadeBottom,
+            FrameLayout.LayoutParams(MATCH_PARENT, px(28)).apply {
+                leftMargin = px(40)
+                topMargin = px(86) + calRows() * portraitCalRowH - px(28)
+                rightMargin = px(40)
+            },
+        )
+        addToStack(calendarCard, px(86) + calRows() * portraitCalRowH + px(26), px(30))
+
+        // layout44: reorderable widgets below the fixed header
+        // and hero, restored into the saved order. Long-press a
+        // widget to drag it; the bar below (完了 / デフォルトに
+        // 戻す) shows only in reorder mode.
+        newsTicker = makeTicker(px(36)).apply {
+            text = L10n.t("ニュース取得中…", "Loading news…")
+        }
+        addToStack(newsTicker!!, px(72), px(20))
+        stockTicker = makeTicker(px(36)).apply {
+            text = L10n.t("株価取得中…", "Loading stocks…")
+        }
+        addToStack(stockTicker!!, px(72), px(20))
+        refreshTickers()
+        chartViews.clear()
+        listOf("chart1", "chart2", "chart3").forEach { id ->
+            val cv = ChartView(this@MainActivity).apply {
+                background = roundedBg(0x730A1536, px(42).toFloat())
+            }
+            chartViews[id] = cv
+            addToStack(cv, px(360), px(24))
+        }
+        refreshCharts()
+        val stickyRowsP = uiPrefs().getInt("sticky_rows", 3).coerceIn(1, 8)
+        val stickyFrame = FrameLayout(this@MainActivity).apply {
+            background = roundedBg(0x730A1536, px(42).toFloat())
+            addView(
+                label(L10n.t("付箋", "Sticky"), px(36), true).apply {
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setTextColor(0xFF7DE8D4.toInt())
+                },
+                FrameLayout.LayoutParams(px(860), px(56)).apply {
+                    leftMargin = px(40); topMargin = px(16)
+                },
+            )
+            pinnedNoticeView.setTextColor(stickyTextColor())
+            (pinnedNoticeView.parent as? android.view.ViewGroup)
+                ?.removeView(pinnedNoticeView)
+            val scroll = ScrollView(this@MainActivity).apply {
+                isVerticalScrollBarEnabled = false
+                addView(
+                    pinnedNoticeView,
+                    FrameLayout.LayoutParams(px(860), WRAP_CONTENT),
+                )
+            }
+            addView(
+                scroll,
+                FrameLayout.LayoutParams(px(860), px(52) * stickyRowsP).apply {
+                    leftMargin = px(40); topMargin = px(80)
+                },
+            )
+            startStickyAutoScroll(scroll)
+        }
+        stickyWidget = stickyFrame
+        addToStack(stickyFrame, px(110) + px(52) * stickyRowsP, px(24))
+        portraitWidgets = listOf(
+            "anniv" to annivBlock,
+            "talk" to talk,
+            "weather" to weatherCard,
+            "weekly" to weeklyPanel,
+            "calendar" to calendarCard,
+            "news" to (newsTicker ?: calendarCard),
+            "stock" to (stockTicker ?: calendarCard),
+            "chart1" to (chartViews["chart1"] ?: calendarCard),
+            "chart2" to (chartViews["chart2"] ?: calendarCard),
+            "chart3" to (chartViews["chart3"] ?: calendarCard),
+            "sticky" to (stickyWidget ?: calendarCard),
+        )
+        applyWidgetOrder(loadWidgetOrder())
+        reorderBarHeightPx = px(150)
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            background = roundedBg(0xE61B2342.toInt(), px(48).toFloat(), 0x2BFFFFFF, 1)
+            setPadding(px(24), px(16), px(24), px(16))
+        }
+        val barRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        bar.addView(barRow)
+        fun barButton(text: String, action: () -> Unit): TextView =
+            label(text, px(40), true).apply {
+                background = roundedBg(0x20FFFFFF, px(36).toFloat())
+                setPadding(px(44), px(18), px(44), px(18))
+                isClickable = true
+                setOnClickListener { action() }
+            }
+        barRow.addView(
+            barButton(L10n.t("デフォルトに戻す", "Reset to default")) {
+                AlertDialog.Builder(
+                    this@MainActivity,
+                    android.R.style.Theme_DeviceDefault_Dialog_Alert,
+                )
+                    .setTitle(L10n.t("デフォルトに戻す？", "Reset to default?"))
+                    .setMessage(
+                        L10n.t("並び順を戻すよ。", "Widget order resets."),
+                    )
+                    .setPositiveButton(L10n.t("戻す", "Reset")) { _, _ ->
+                        resetWidgetOrder()
+                    }
+                    .setNegativeButton(L10n.t("やめる", "Cancel"), null)
+                    .show()
+            },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+                .apply { marginEnd = px(24) },
+        )
+        barRow.addView(
+            barButton(L10n.t("完了", "Done")) { exitReorderMode() },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT),
+        )
+        // layout62: portrait gets the same background colour
+        // palette + opacity as landscape, for the widget last
+        // grabbed in reorder mode.
+        landscapeWidgetOriginalBg =
+            portraitWidgets.associate { (id, view) -> id to view.background }
+        loadLandscapeWidgetColors()
+        for ((id, view) in portraitWidgets) {
+            if (id != "talk") applyLandscapeWidgetColor(id, view)
+        }
+        val pColorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        bar.addView(pColorRow)
+        fun pSwatch(rgb: Int?) {
+            val dot = label(if (rgb == null) "✕" else "", px(34), true).apply {
+                background = roundedBg(
+                    if (rgb == null) 0x33FFFFFF else (0xFF shl 24) or rgb,
+                    px(36).toFloat(), 0x59FFFFFF, 1,
+                )
+                isClickable = true
+                setOnClickListener {
+                    val id = portraitSelectedId ?: return@setOnClickListener
+                    val view = portraitWidgets
+                        .firstOrNull { it.first == id }?.second
+                        ?: return@setOnClickListener
+                    if (rgb == null) {
+                        landscapeWidgetColors.remove(id)
+                    } else {
+                        val alpha = landscapeWidgetColors[id]
+                            ?.let { android.graphics.Color.alpha(it) } ?: 0x73
+                        landscapeWidgetColors[id] =
+                            (alpha shl 24) or (rgb and 0xFFFFFF)
+                    }
+                    applyLandscapeWidgetColor(id, view)
+                    saveLandscapeWidgetColors()
+                }
+            }
+            pColorRow.addView(
+                dot,
+                LinearLayout.LayoutParams(px(64), px(64))
+                    .apply { marginStart = px(10) },
+            )
+        }
+        pSwatch(null)
+        for (rgb in listOf(
+            0xFFFFFF, 0x000000, 0x0A1536, 0xF472B6,
+            0x3DD598, 0x38BDF8, 0xF59E0B, 0xEF4444,
+        )) {
+            pSwatch(rgb)
+        }
+        val pOpacity = android.widget.SeekBar(this).apply {
+            max = 255
+            progress = 0x73
+            setOnSeekBarChangeListener(
+                object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(
+                        bar: android.widget.SeekBar?,
+                        progress: Int,
+                        fromUser: Boolean,
+                    ) {
+                        if (!fromUser) return
+                        val id = portraitSelectedId ?: return
+                        val view = portraitWidgets
+                            .firstOrNull { it.first == id }?.second ?: return
+                        val rgb = landscapeWidgetColors[id]
+                            ?.and(0xFFFFFF) ?: 0x0A1536
+                        landscapeWidgetColors[id] = (progress shl 24) or rgb
+                        applyLandscapeWidgetColor(id, view)
+                    }
+
+                    override fun onStartTrackingTouch(
+                        bar: android.widget.SeekBar?,
+                    ) = Unit
+
+                    override fun onStopTrackingTouch(
+                        bar: android.widget.SeekBar?,
+                    ) {
+                        saveLandscapeWidgetColors()
+                    }
+                },
+            )
+        }
+        bar.addView(
+            pOpacity,
+            LinearLayout.LayoutParams(px(680), px(64)),
+        )
+        reorderBar = bar
+        root.addView(
+            bar,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = px(36)
+            },
+        )
+        // layout44: tapping an empty part of the standby screen
+        // toggles the header menu (same rule as landscape: the
+        // click only fires when no child consumed the tap, so
+        // the talk button, calendar tabs and header icons keep
+        // their own actions). In reorder mode the stack
+        // intercepts everything, so this cannot fire there.
+        root.setOnClickListener {
+            if (menuAutoHideEnabled()) setMenuShown(!menuShown)
+            else setMenuShown(true)
+        }
+        showMenuBriefly()
+
+        // layout41: tablet fit. The stack is sized from the
+        // width alone (1080px reference), so on a display whose
+        // aspect is wider than a phone's (e.g. an 8-inch tablet
+        // at 16:10) the fixed-height cards run past the bottom
+        // and the calendar card ends up off-screen with no way
+        // to scroll to it. Whenever the visible cards' total
+        // height exceeds the screen, shrink the whole stack
+        // uniformly (top-centre pivot) just enough to fit; when
+        // everything already fits -- the phone's usual case --
+        // the scale stays exactly 1 and nothing changes. The
+        // check runs on every layout pass, so cards appearing,
+        // growing (precip panel, more calendar rows) or going
+        // away re-fit automatically.
+        val fitListener = ViewTreeObserver.OnGlobalLayoutListener {
+            fitPortraitStack(stack)
+        }
+        stack.viewTreeObserver.addOnGlobalLayoutListener(fitListener)
+        stack.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                v.viewTreeObserver.removeOnGlobalLayoutListener(fitListener)
+            }
+        })
 
         walk = StandbyMotion(stack, lake, shadeView, avatarFrame, hero, talk, listOf(standbyNightBtn, gearBtn, micState))
         return root
     }
 
+
+    /** layout41: uniform shrink-to-fit for the portrait card
+     *  stack (see the listener installed in
+     *  buildPortraitStandbyLayout). Required height is the sum
+     *  of the visible children's fixed heights and margins plus
+     *  the stack padding, in unscaled layout pixels; scaling
+     *  the stack view itself leaves every card's internal
+     *  geometry untouched, so nothing clips or distorts. */
+    private fun fitPortraitStack(stack: LinearLayout) {
+        // layout42: available height is the ROOT's height, not
+        // the stack's -- the stack itself is laid out at a fixed
+        // design height (see buildPortraitStandbyLayout) so its
+        // cards are never truncated by measure.
+        var available = (stack.parent as? View)?.height ?: 0
+        // layout44: in reorder mode the bottom bar overlays the
+        // stack, so reserve its height in the fit; the stack
+        // shrinks just enough that no widget hides under the bar.
+        if (reorderMode) available -= reorderBarHeightPx
+        // layout47: the warning band is fixed at the screen
+        // bottom (root overlay); while it shows, reserve its
+        // height + margins so the stack fits above it.
+        if (!reorderMode && ::infoBand.isInitialized &&
+            infoBand.visibility == View.VISIBLE &&
+            infoBand.parent === stack.parent
+        ) {
+            available -= (192f * portraitUnit).toInt()
+        }
+        if (stack.width <= 0 || available <= 0) return
+        var required = stack.paddingTop + stack.paddingBottom
+        for (i in 0 until stack.childCount) {
+            val child = stack.getChildAt(i)
+            if (child.visibility == View.GONE) continue
+            val lp = child.layoutParams as? LinearLayout.LayoutParams ?: continue
+            val h = if (lp.height > 0) lp.height else child.measuredHeight
+            required += h + lp.topMargin + lp.bottomMargin
+        }
+        val scale = if (required > available) {
+            available.toFloat() / required
+        } else {
+            1f
+        }
+        if (kotlin.math.abs(stack.scaleX - scale) > 0.001f) {
+            stack.pivotX = stack.width / 2f
+            stack.pivotY = 0f
+            stack.scaleX = scale
+            stack.scaleY = scale
+        }
+    }
 
     /** Landscape standby center weather card: city + current
      *  temperature, today's condition/temperatures, and
@@ -2910,26 +4901,38 @@ class MainActivity : Activity() {
         if (key == lastCalendarKey) return
         lastCalendarKey = key
         calendarRows.removeAllViews()
+        calendarRows.translationY = 0f
         if (display is CalendarCardDisplay.Hidden) {
             calendarCard.visibility = View.GONE
+            stopPortraitCalScroll()
             return
         }
         val u = resources.displayMetrics.widthPixels / 1080f
         fun px(v: Int): Int = (v * u).toInt()
         styleCalTab(portraitCalTabToday, calTabOffset == 0, px(24).toFloat())
         styleCalTab(portraitCalTabTomorrow, calTabOffset == 1, px(24).toFloat())
-        var rows = 0
+        // Row factories (not views) so an overflowing list can be
+        // built twice: the duplicate copy below the first makes
+        // the crawl wrap seamlessly, exactly like the landscape
+        // card (layout18). layout43: every event is built (the
+        // old 6-row cap is gone) because the fixed 3-row frame
+        // plus the crawl shows them all in turn.
+        val rowFactories = mutableListOf<() -> LinearLayout>()
         fun noteRow(text: String, color: Int) {
-            val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-            row.addView(
-                label(text, px(38)).apply {
-                    setTextColor(color)
-                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                },
-                LinearLayout.LayoutParams(0, px(64), 1f),
-            )
-            calendarRows.addView(row)
-            rows++
+            rowFactories += {
+                LinearLayout(this).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(
+                        label(text, px(38)).apply {
+                            setTextColor(color)
+                            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                            isSingleLine = true
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                        },
+                        LinearLayout.LayoutParams(0, portraitCalRowH, 1f),
+                    )
+                }
+            }
         }
         when (display) {
             is CalendarCardDisplay.Hidden -> Unit
@@ -2942,55 +4945,158 @@ class MainActivity : Activity() {
                     is CalendarTabDisplay.Events -> {
                         val dayStartMs = tab.group.date.atStartOfDay(zone).toInstant().toEpochMilli()
                         for (e in tab.group.events) {
-                            if (rows >= 6) break
-                            val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-                            // All-day events get a faint mint wash
-                            // across the row, like the landscape
-                            // card, so they read as day-spanning at
-                            // a glance; the 終日 label stays.
-                            if (e.allDay) {
-                                row.setPadding(px(12), 0, px(12), 0)
-                                row.background = roundedBg(0x2A3DD598, px(14).toFloat(), 0, 0)
+                            val timeLabel = calendarTimeLabel(e, dayStartMs, zone)
+                            val summary = e.summary
+                            val allDay = e.allDay
+                            rowFactories += {
+                                LinearLayout(this).apply {
+                                    gravity = Gravity.CENTER_VERTICAL
+                                    // All-day events get a faint mint wash
+                                    // across the row, like the landscape
+                                    // card, so they read as day-spanning at
+                                    // a glance; the 終日 label stays.
+                                    if (allDay) {
+                                        setPadding(px(12), 0, px(12), 0)
+                                        background = roundedBg(0x2A3DD598, px(14).toFloat(), 0, 0)
+                                    }
+                                    addView(
+                                        label(timeLabel, px(36)).apply {
+                                            setTextColor(0xFFB4C1DF.toInt())
+                                            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                                            isSingleLine = true
+                                            ellipsize = android.text.TextUtils.TruncateAt.END
+                                        },
+                                        LinearLayout.LayoutParams(px(270), portraitCalRowH),
+                                    )
+                                    addView(
+                                        label(summary, px(38)).apply {
+                                            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                                            // Single line so a long title ends
+                                            // in a clean … instead of being
+                                            // sliced at the right edge (layout15;
+                                            // ellipsize alone does nothing on a
+                                            // wrapping TextView). No marquee:
+                                            // vertical movement only, nothing
+                                            // busy.
+                                            isSingleLine = true
+                                            ellipsize = android.text.TextUtils.TruncateAt.END
+                                        },
+                                        LinearLayout.LayoutParams(0, portraitCalRowH, 1f),
+                                    )
+                                }
                             }
-                            row.addView(
-                                label(calendarTimeLabel(e, dayStartMs, zone), px(36)).apply {
-                                    setTextColor(0xFFB4C1DF.toInt())
-                                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                                    isSingleLine = true
-                                    ellipsize = android.text.TextUtils.TruncateAt.END
-                                },
-                                LinearLayout.LayoutParams(px(270), px(64)),
-                            )
-                            row.addView(
-                                label(e.summary, px(38)).apply {
-                                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                                    // Single line so a long title ends
-                                    // in a clean … instead of being
-                                    // sliced at the right edge (layout15;
-                                    // ellipsize alone does nothing on a
-                                    // wrapping TextView). No marquee:
-                                    // vertical movement only, nothing
-                                    // busy.
-                                    isSingleLine = true
-                                    ellipsize = android.text.TextUtils.TruncateAt.END
-                                },
-                                LinearLayout.LayoutParams(0, px(64), 1f),
-                            )
-                            calendarRows.addView(row)
-                            rows++
                         }
                     }
+                    // 0 events: the 予定無し note sits in the same
+                    // fixed 3-row frame (layout43), so the card --
+                    // and with it the whole stack's fit scale --
+                    // keeps its height whatever the count.
                     is CalendarTabDisplay.Empty -> noteRow(tab.label, Color.WHITE)
                 }
             }
         }
+        portraitCalContentH = rowFactories.size * portraitCalRowH
+        val viewportH = calRows() * portraitCalRowH
+        val copies = if (portraitCalContentH > viewportH) 2 else 1
+        repeat(copies) {
+            for (factory in rowFactories) {
+                calendarRows.addView(
+                    factory(),
+                    LinearLayout.LayoutParams(MATCH_PARENT, portraitCalRowH),
+                )
+            }
+        }
+        // Pin the rows container to its full content height, the
+        // same lesson as the landscape card: as WRAP_CONTENT
+        // inside the fixed viewport it would be measured AT_MOST
+        // the viewport and rows past the third would collapse to
+        // height 0, so the crawl would step through blank space.
+        val rowsLp = calendarRows.layoutParams as FrameLayout.LayoutParams
+        rowsLp.height = calendarRows.childCount * portraitCalRowH
+        calendarRows.layoutParams = rowsLp
+        // Fixed 3-row frame (layout43): the card height never
+        // follows the row count again, so fitPortraitStack sees
+        // a constant and the stack scale stays put.
         val lp = calendarCard.layoutParams as LinearLayout.LayoutParams
-        val newH = px(86) + rows * px(64) + px(26)
-        if (lp.height != newH) {
-            lp.height = newH
+        val fixedH = px(86) + viewportH + px(26)
+        if (lp.height != fixedH) {
+            lp.height = fixedH
             calendarCard.layoutParams = lp
         }
         calendarCard.visibility = View.VISIBLE
+        calendarCard.post { restartPortraitCalScroll() }
+    }
+
+    private fun stopPortraitCalScroll() {
+        portraitCalJob?.cancel()
+        portraitCalJob = null
+        if (::calendarRows.isInitialized) calendarRows.translationY = 0f
+        if (::calendarFadeTop.isInitialized) calendarFadeTop.visibility = View.GONE
+        if (::calendarFadeBottom.isInitialized) calendarFadeBottom.visibility = View.GONE
+    }
+
+    /**
+     * Auto-scroll for the portrait calendar card (layout43):
+     * the landscape card's seamless crawl, sized for the phone
+     * stack. When the rows overflow the fixed 3-row frame the
+     * content glides up continuously -- nobody swipes a standby
+     * display -- with a duplicate copy below the first so the
+     * first event follows the last with no snap back to the
+     * top. Edge fades melt rows crossing the frame instead of
+     * leaving them half-sliced; the top fade follows the offset
+     * (in at the start of the cycle, out again as the wrap
+     * approaches) so the resting first rows stay clean.
+     */
+    private fun restartPortraitCalScroll() {
+        stopPortraitCalScroll()
+        if (!portraitMode || calendarCard.visibility != View.VISIBLE) return
+        val contentH = portraitCalContentH
+        val viewH = calRows() * portraitCalRowH
+        if (contentH <= viewH) return
+        val fadeH = calendarFadeBottom.height.takeIf { it > 0 }
+            ?: (28 * resources.displayMetrics.widthPixels / 1080)
+        calendarFadeBottom.visibility = View.VISIBLE
+        calendarFadeTop.visibility = View.VISIBLE
+        calendarFadeTop.alpha = 0f
+        portraitCalJob = uiScope.launch {
+            suspend fun pause(ms: Long) {
+                var waited = 0L
+                while (waited < ms) {
+                    val chunk = minOf(200L, ms - waited)
+                    delay(chunk)
+                    waited += chunk
+                }
+            }
+            // Brief rest at the top so the first events can be
+            // read before the crawl starts; after that it loops
+            // continuously with no end pause -- the duplicate
+            // copy makes the wrap seamless (layout18).
+            calendarRows.translationY = 0f
+            pause(2_500L)
+            // One row in ~2.7s: the landscape card's pace
+            // (~14px/s over 27px rows) scaled to these rows.
+            val speedPxPerSec = portraitCalRowH * 0.375f
+            var off = 0f
+            var lastFrameNanos = 0L
+            while (isActive && portraitMode) {
+                if (!standbyContainer.isShown) {
+                    pause(400L)
+                    lastFrameNanos = 0L
+                    continue
+                }
+                val frameNanos = awaitFrameNanos()
+                if (lastFrameNanos > 0L) {
+                    val dtMs = ((frameNanos - lastFrameNanos) / 1_000_000L)
+                        .coerceIn(0L, 50L)
+                    off += speedPxPerSec * dtMs / 1_000f
+                    if (off >= contentH) off -= contentH
+                    calendarRows.translationY = -off
+                    calendarFadeTop.alpha =
+                        (minOf(off, contentH - off) / fadeH).coerceIn(0f, 1f)
+                }
+                lastFrameNanos = frameNanos
+            }
+        }
     }
 
     /** Charge-priority monitor (portrait only, ~15s cadence from
@@ -3071,7 +5177,12 @@ class MainActivity : Activity() {
         if (portrait) {
             canvas.addView(lake, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         } else {
-            canvas.place(lake, -67, -34, 1094, 548)
+            // layout53: backdrop fills the whole panel, not
+            // just the 960x480 design canvas, so a 16:10
+            // tablet call screen has no dark bands above and
+            // below the centered content.
+            lake.scaleType = ImageView.ScaleType.CENTER_CROP
+            outer.addView(lake, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         val shade = View(this).apply {
             background = GradientDrawable(
@@ -3082,7 +5193,7 @@ class MainActivity : Activity() {
         if (portrait) {
             canvas.addView(shade, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         } else {
-            canvas.place(shade, 0, 0, 960, 480)
+            outer.addView(shade, 1, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         // Portrait metrics scale with the display width (720px
         // reference, e.g. Rakuten Hand 5G); landscape keeps the
@@ -3164,11 +5275,18 @@ class MainActivity : Activity() {
             setOnTouchListener { _, ev ->
                 if (ev.action == MotionEvent.ACTION_MOVE || ev.action == MotionEvent.ACTION_DOWN) {
                     userScrolledUp = true
-                    jumpLatestBtn.visibility = View.VISIBLE
                     scheduleAutoScrollResume()
                 }
+                // layout45: merely touching the caption card used
+                // to pop the "jump to latest" button even when the
+                // transcript fit / was already at the latest line
+                // (and tapping it then did nothing). Visibility is
+                // now derived from the actual scroll position;
+                // post so the scroll from this touch has applied.
+                post { updateJumpLatestVisibility() }
                 false
             }
+            setOnScrollChangeListener { _, _, _, _, _ -> updateJumpLatestVisibility() }
             background = roundedBg(0x990A1536.toInt(), 24f)
             captionTextView = TextView(context).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
@@ -3185,14 +5303,17 @@ class MainActivity : Activity() {
         }
         jumpLatestBtn = TextView(this).apply {
             text = L10n.t("↓ 最新へ", "↓ Latest")
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            // layout45: design px like every other call-screen
+            // label. 14sp scaled with density/font-scale, so on
+            // the tablet it overflowed the fixed 160x56 pill,
+            // wrapped, and only a sliver of glyph showed.
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, px(24).toFloat())
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(0xFF0B0E14.toInt())
             gravity = Gravity.CENTER
-            // Font padding + vertical padding overflowed the fixed
-            // button height and sliced the glyphs on device.
             includeFontPadding = false
-            setPadding(dp(14), dp(2), dp(14), dp(2))
+            isSingleLine = true
+            setPadding(px(8), 0, px(8), 0)
             background = roundedBg(0xFF38BDF8.toInt(), dp(20).toFloat())
             visibility = View.GONE
             setOnClickListener {
@@ -3496,6 +5617,54 @@ class MainActivity : Activity() {
         if (!userScrolledUp) scrollCaptionToBottom()
     }
 
+    /** layout45: the line-snapped scroll position that shows
+     *  the newest caption line, or 0 when the whole transcript
+     *  already fits the card. Mirrors scrollCaptionToBottom's
+     *  target computation (minScroll / line-top snap / step
+     *  back inside the scroll range). */
+    private fun captionLatestTarget(): Int {
+        if (!::captionTextView.isInitialized || !::captionScrollView.isInitialized) return 0
+        val layout = captionTextView.layout ?: return 0
+        if (layout.lineCount == 0 || captionScrollView.height == 0) return 0
+        val last = layout.lineCount - 1
+        val minScroll = captionScrollView.paddingTop + layout.getLineBottom(last) -
+            (captionScrollView.height - captionScrollView.paddingBottom)
+        if (minScroll <= 0) return 0
+        val contentH = captionTextView.height +
+            captionScrollView.paddingTop + captionScrollView.paddingBottom
+        val maxScroll = maxOf(0, contentH - captionScrollView.height)
+        var target = layout.getLineTop(last)
+        for (i in 0..last) {
+            if (layout.getLineTop(i) >= minScroll) {
+                target = layout.getLineTop(i)
+                break
+            }
+        }
+        if (target > maxScroll) {
+            var stepped = 0
+            for (i in 0..last) {
+                if (layout.getLineTop(i) > maxScroll) break
+                stepped = layout.getLineTop(i)
+            }
+            target = stepped
+        }
+        return target
+    }
+
+    /** layout45: "↓ 最新へ" shows only while the user has
+     *  scrolled away from an overflowing transcript's latest
+     *  line. Touching the card at the latest position, a
+     *  transcript that fits, auto-scroll resuming, or scrolling
+     *  back to the bottom all keep / put it away. */
+    private fun updateJumpLatestVisibility() {
+        if (!::jumpLatestBtn.isInitialized || !::captionScrollView.isInitialized) return
+        val target = captionLatestTarget()
+        val slack = maxOf(8, captionTextView.lineHeight / 2)
+        val show = userScrolledUp && target > 0 &&
+            captionScrollView.scrollY < target - slack
+        jumpLatestBtn.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
     private fun scrollCaptionToBottom(attempt: Int = 0, verification: Boolean = false) {
         captionScrollView.post {
             // A verification pass (attempt > 0) must not fight a
@@ -3527,6 +5696,7 @@ class MainActivity : Activity() {
             val maxScroll = maxOf(0, contentH - captionScrollView.height)
             if (maxScroll == 0) {
                 captionScrollView.scrollTo(0, 0)
+                updateJumpLatestVisibility()
                 return@post
             }
             // Snap UP to a line top, never down: the old
@@ -3567,6 +5737,7 @@ class MainActivity : Activity() {
                 (captionScrollView.height - captionScrollView.paddingBottom)
             if (minScroll <= 0) {
                 captionScrollView.scrollTo(0, 0)
+                updateJumpLatestVisibility()
                 return@post
             }
             // Do NOT clamp the target to maxScroll. Without the
@@ -3612,6 +5783,7 @@ class MainActivity : Activity() {
             if (captionScrollView.scrollY != target) {
                 captionScrollView.scrollTo(0, target)
             }
+            updateJumpLatestVisibility()
             // Verification pass on the next frame: if the
             // transcript grew again after this computation (or a
             // layout landed late), recompute from the fresh
@@ -3630,35 +5802,86 @@ class MainActivity : Activity() {
         }
     }
 
+    /** First-run setup (token / pairing / done). layout38:
+     *  portrait phones get their own large-type layout scaled
+     *  from the same 1080px-wide reference as the portrait
+     *  standby and settings, so the whole flow fits one tall
+     *  screen with big, left-aligned, numbered steps. The
+     *  landscape Echo canvas keeps its 960x480 geometry with
+     *  slightly larger text. */
     private fun buildSetupLayout() = FrameLayout(this).apply {
         visibility = View.GONE
-        setupStepHeader = label("", 30, true).apply { gravity = Gravity.CENTER_VERTICAL }
-        place(setupStepHeader, 40, 28, 750, 54)
-        setupCloseBtn = roundButton(R.drawable.ic_close, L10n.t("待機へ戻る", "Back to standby")) { EchoMuseRuntime.openSetupStep(null) }
-        place(setupCloseBtn, 866, 28, 54, 54)
-        setupTitle = label("", 26, true)
-        place(setupTitle, 40, 94, 880, 44)
-        setupStatus = label("", 20).apply { setTextColor(mint) }
-        place(setupStatus, 40, 140, 880, 74)
-        setupHelpTitle = label("", 20, true)
-        place(setupHelpTitle, 40, 218, 880, 36)
-        setupHelp = label("", 19).apply {
+        val dm = resources.displayMetrics
+        val pu = if (portraitMode) dm.widthPixels / 1080f else 1f
+        fun spx(v: Int): Int = if (portraitMode) (v * pu).toInt() else v
+        val canvasW = if (portraitMode) dm.widthPixels else 960
+        val canvasH = if (portraitMode) dm.heightPixels else 480
+        val marginX = if (portraitMode) spx(64) else 40
+        val contentW = canvasW - marginX * 2
+        val headerSize = if (portraitMode) spx(58) else 30
+        val headerY = if (portraitMode) spx(72) else 28
+        val headerH = if (portraitMode) spx(92) else 54
+        val closeSize = if (portraitMode) spx(96) else 54
+        val titleSize = if (portraitMode) spx(54) else 28
+        val titleY = if (portraitMode) spx(216) else 92
+        val titleH = if (portraitMode) spx(84) else 44
+        val statusSize = if (portraitMode) spx(46) else 22
+        val statusY = if (portraitMode) spx(330) else 140
+        val statusH = if (portraitMode) spx(240) else 66
+        val helpTitleSize = if (portraitMode) spx(46) else 22
+        val helpTitleY = if (portraitMode) spx(620) else 212
+        val helpTitleH = if (portraitMode) spx(72) else 34
+        val helpSize = if (portraitMode) spx(44) else 21
+        val helpY = if (portraitMode) spx(716) else 250
+        val btnSize = if (portraitMode) spx(46) else 22
+        val btnH = if (portraitMode) spx(116) else 60
+        val actionsY = if (portraitMode) canvasH - spx(120) - btnH else 384
+        val helpH = actionsY - helpY - if (portraitMode) spx(48) else 8
+        setupStepHeader = label("", headerSize, true).apply { gravity = Gravity.CENTER_VERTICAL }
+        place(setupStepHeader, marginX, headerY, contentW - closeSize - spx(24), headerH)
+        setupCloseBtn = if (portraitMode) {
+            centeredIconButton(R.drawable.ic_close, L10n.t("待機へ戻る", "Back to standby"), spx(46), spx(48).toFloat()) {
+                EchoMuseRuntime.openSetupStep(null)
+            }
+        } else {
+            roundButton(R.drawable.ic_close, L10n.t("待機へ戻る", "Back to standby")) { EchoMuseRuntime.openSetupStep(null) }
+        }
+        place(setupCloseBtn, canvasW - marginX - closeSize, headerY + (headerH - closeSize) / 2, closeSize, closeSize)
+        setupTitle = label("", titleSize, true).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        }
+        place(setupTitle, marginX, titleY, contentW, titleH)
+        setupStatus = label("", statusSize).apply {
+            setTextColor(mint)
+            gravity = Gravity.START or Gravity.TOP
+            setLineSpacing(if (portraitMode) spx(12).toFloat() else 4f, 1f)
+        }
+        place(setupStatus, marginX, statusY, contentW, statusH)
+        setupHelpTitle = label("", helpTitleSize, true).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        }
+        place(setupHelpTitle, marginX, helpTitleY, contentW, helpTitleH)
+        setupHelp = label("", helpSize).apply {
             setTextColor(0xFFD4DAEF.toInt())
-            setLineSpacing(6f, 1f)
+            gravity = Gravity.START or Gravity.TOP
+            setLineSpacing(if (portraitMode) spx(18).toFloat() else 3f, 1f)
         }
-        place(setupHelp, 40, 256, 880, 108)
+        place(setupHelp, marginX, helpY, contentW, helpH)
         val actions = LinearLayout(context).apply { gravity = Gravity.CENTER }
-        setupSecondaryBtn = label("", 20, true).apply {
-            background = roundedBg(0x12FFFFFF, 30f, 0x2BFFFFFF, 1)
-            setPadding(26, 0, 26, 0)
+        setupSecondaryBtn = label("", btnSize, true).apply {
+            background = roundedBg(0x12FFFFFF, btnH / 2f, 0x2BFFFFFF, 1)
+            setPadding(spx(34), 0, spx(34), 0)
         }
-        actions.addView(setupSecondaryBtn, LinearLayout.LayoutParams(WRAP_CONTENT, 60).apply { marginEnd = 16 })
-        setupPrimaryBtn = label("", 20, true).apply {
+        actions.addView(
+            setupSecondaryBtn,
+            LinearLayout.LayoutParams(WRAP_CONTENT, btnH).apply { marginEnd = spx(20) },
+        )
+        setupPrimaryBtn = label("", btnSize, true).apply {
             setTextColor(ink)
-            setPadding(30, 0, 30, 0)
+            setPadding(spx(40), 0, spx(40), 0)
         }
-        actions.addView(setupPrimaryBtn, WRAP_CONTENT, 60)
-        place(actions, 40, 380, 880, 60)
+        actions.addView(setupPrimaryBtn, WRAP_CONTENT, btnH)
+        place(actions, marginX, actionsY, contentW, btnH)
     }
 
     private fun buildSettingsOverlay() = FrameLayout(this).apply {
@@ -3687,7 +5910,7 @@ class MainActivity : Activity() {
         val rowTitleSize = if (portraitMode) spx(40) else 22
         val rowH = if (portraitMode) spx(100) else 38
         val rowPitch = if (portraitMode) spx(130) else 46
-        val firstRowY = if (portraitMode) spx(176) else 96
+        val firstRowY = if (portraitMode) spx(260) else 108
         val optTextSize = if (portraitMode) spx(36) else 19
         val optH = if (portraitMode) spx(76) else 36
         val optPadX = if (portraitMode) spx(36) else 24
@@ -3708,9 +5931,9 @@ class MainActivity : Activity() {
         val contentH = if (portraitMode) {
             // layout33: +1 row for the layout30 version row,
             // which overflowed the portrait scroll content.
-            firstRowY + rowPitch * 44 + rowH + spx(70)
+            firstRowY + rowPitch * 45 + rowH + spx(70)
         } else {
-            firstRowY + rowPitch * 36 + rowH + 40
+            firstRowY + rowPitch * 37 + rowH + 40
         }
         // Rows live in a scrollable content frame so the list can
         // grow past the 480px-tall landscape canvas (v9 adds the
@@ -3724,7 +5947,32 @@ class MainActivity : Activity() {
         // do not slide under the title and close button (the title
         // band ends above firstRowY, so the first row never touches
         // it either).
-        place(View(context).apply { setBackgroundColor(0xFF11172E.toInt()) }, 0, 0, canvasW, firstRowY)
+        place(View(context).apply {
+            setBackgroundColor(0xFF11172E.toInt())
+            if (!portraitMode) {
+                var downX = 0f
+                var downY = 0f
+                var startTx = 0f
+                var startTy = 0f
+                setOnTouchListener { _, ev ->
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downX = ev.rawX
+                            downY = ev.rawY
+                            startTx = overlay.translationX
+                            startTy = overlay.translationY
+                            true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            overlay.translationX = startTx + ev.rawX - downX
+                            overlay.translationY = startTy + ev.rawY - downY
+                            true
+                        }
+                        else -> true
+                    }
+                }
+            }
+        }, 0, 0, canvasW, firstRowY)
         place(label(L10n.t("設定", "Settings"), titleSize, true), marginX, headerY, if (portraitMode) spx(240) else 62, headerH)
         if (portraitMode) {
             place(
@@ -3737,6 +5985,12 @@ class MainActivity : Activity() {
             place(roundButton(R.drawable.ic_close, L10n.t("閉じる", "Close")) { overlay.visibility = View.GONE }, 866, 28, 54, 54)
         }
         var rowIndex = 0
+        val settingsRows = mutableListOf<Pair<String, LinearLayout>>()
+        // layout80: last non-empty row title; continuation rows
+        // (title="") inherit it so category filtering keeps
+        // them with their parent row instead of dumping every
+        // sub-line into the fallback category.
+        var lastRowTitle = ""
         // divider=false makes the row a continuation line of the
         // group above it (portrait two-line groups): no separator
         // is drawn above it, so the group reads as one block.
@@ -3744,8 +5998,17 @@ class MainActivity : Activity() {
             val y = firstRowY + rowIndex * rowPitch
             rowIndex++
             val line = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-            line.addView(label(title, rowTitleSize).apply { gravity = Gravity.CENTER_VERTICAL }, LinearLayout.LayoutParams(0, rowH, 1f))
+            line.addView(label(title, rowTitleSize).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                maxLines = 1
+                setAutoSizeTextTypeUniformWithConfiguration(
+                    10, rowTitleSize, 1,
+                    android.util.TypedValue.COMPLEX_UNIT_PX,
+                )
+            }, LinearLayout.LayoutParams(0, rowH, 1f))
             content.place(line, marginX, y, contentW, rowH)
+            if (title.isNotEmpty()) lastRowTitle = title
+            settingsRows.add(lastRowTitle to line)
             if (divider && y > firstRowY) content.place(View(context).apply { setBackgroundColor(0x21FFFFFF) }, marginX, y, contentW, 1)
             return line
         }
@@ -3770,7 +6033,7 @@ class MainActivity : Activity() {
             format: (Int) -> String,
             onChange: (Int) -> Unit,
         ): Pair<SeekBar, TextView> {
-            val thumbSize = if (portraitMode) spx(96) else 34
+            val thumbSize = if (portraitMode) spx(52) else 30
             val bar = SeekBar(context).apply {
                 min = minValue
                 max = maxValue
@@ -3787,7 +6050,19 @@ class MainActivity : Activity() {
                     android.content.res.ColorStateList.valueOf(0x33FFFFFF)
                 setPadding(thumbSize / 2, 0, thumbSize / 2, 0)
             }
-            val value = label(format(bar.progress), optTextSize, true).apply {
+            // layout80: keep the title at the same size as
+            // other rows -- give it more weight and a higher
+            // autosize floor so it is not squeezed tiny by
+            // the bar.
+            (getChildAt(0) as? TextView)?.let { titleView ->
+                titleView.setAutoSizeTextTypeUniformWithConfiguration(
+                    rowTitleSize * 3 / 4, rowTitleSize, 1,
+                    android.util.TypedValue.COMPLEX_UNIT_PX,
+                )
+                (titleView.layoutParams as? LinearLayout.LayoutParams)
+                    ?.weight = 1.3f
+            }
+            val value = label(format(bar.progress), rowTitleSize, true).apply {
                 gravity = Gravity.END or Gravity.CENTER_VERTICAL
                 setTextColor(mint)
             }
@@ -3800,7 +6075,7 @@ class MainActivity : Activity() {
                 override fun onStartTrackingTouch(seekBar: SeekBar) {}
                 override fun onStopTrackingTouch(seekBar: SeekBar) {}
             })
-            addView(bar, LinearLayout.LayoutParams(0, rowH, 2f).apply { marginStart = optMargin })
+            addView(bar, LinearLayout.LayoutParams(0, rowH, 1.7f).apply { marginStart = optMargin })
             addView(
                 value,
                 LinearLayout.LayoutParams(if (portraitMode) spx(190) else 118, rowH)
@@ -3818,6 +6093,42 @@ class MainActivity : Activity() {
         languageButtons = listOf("日本語", "English").mapIndexed { index, name ->
             language.option(name) { EchoMuseRuntime.setEnglishUi(index == 1) }
         }
+        // layout80: echo guard (設定 category). Default off;
+        // turning it on asks first, because Muse cannot be
+        // interrupted while speaking with it on.
+        echoGuardSwitch = android.widget.Switch(context).apply {
+            contentDescription = L10n.t("エコー対策", "Echo guard")
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(mint, Color.LTGRAY))
+            switchMinWidth = switchMinW
+            setOnClickListener {
+                if (isChecked) {
+                    // Revert until confirmed; render sync also
+                    // keeps it off while state is still false.
+                    isChecked = false
+                    AlertDialog.Builder(
+                        this@MainActivity,
+                        android.R.style.Theme_DeviceDefault_Dialog_Alert,
+                    )
+                        .setTitle(L10n.t("エコー対策をオンにする？", "Turn on echo guard?"))
+                        .setMessage(
+                            L10n.t(
+                                "Museが話してる間はマイクの音を送らなくなるから、途中で割り込めなくなるよ。タブレットでMuseの声を拾ってループするとき用だよ。",
+                                "Mic audio is not sent while Muse is speaking, so you cannot interrupt mid-sentence. For tablets that pick up Muse's own voice and loop.",
+                            ),
+                        )
+                        .setPositiveButton(L10n.t("オンにする", "Turn on")) { _, _ ->
+                            EchoMuseRuntime.setEchoGuardEnabled(true)
+                            echoGuardSwitch.isChecked = true
+                        }
+                        .setNegativeButton(L10n.t("やめる", "Cancel"), null)
+                        .show()
+                } else {
+                    EchoMuseRuntime.setEchoGuardEnabled(false)
+                }
+            }
+        }
+        row(L10n.t("エコー対策", "Echo guard")).addView(echoGuardSwitch, switchW, switchH)
         val modes = row(L10n.t("メイン宛ての経路", "Main chat path"))
         val modeNote = label(L10n.t("サイドチャット宛ては常に映像経路", "Side chats always use video"), statusSize).apply { setTextColor(0xFFB4C1DF.toInt()) }
         if (portraitMode) {
@@ -3890,7 +6201,7 @@ class MainActivity : Activity() {
         // label line and the remaining three move to a
         // divider-less second line (right-aligned, like the wake
         // group). Landscape keeps all five on the one row.
-        val sessionLimit = row(L10n.t("セッション上限", "Session limit"))
+        val sessionLimit = row(L10n.t("セッション上限（初期値 5分）", "Session limit (default 5 min)"))
         val sessionEntries = listOf(300 to L10n.t("5分", "5 min"), 600 to L10n.t("10分", "10 min"), 900 to L10n.t("15分", "15 min"),
             1800 to L10n.t("30分", "30 min"), 3600 to L10n.t("60分", "60 min"))
         sessionLimitButtons = if (portraitMode) {
@@ -3911,7 +6222,7 @@ class MainActivity : Activity() {
         // before the call ends by itself. Slider 3-120s, with
         // the far-right end meaning 切らない (0). A question
         // reply doubles the effective limit (service side).
-        val silenceTimeout = row(L10n.t("無音で終了", "End on silence"))
+        val silenceTimeout = row(L10n.t("無音で終了（初期値 15秒）", "End on silence (default 15s)"))
         val silenceInitial = EchoMuseRuntime.state.value.silenceTimeoutSec
             .let { if (it == 0) 118 else (it - 3).coerceIn(0, 117) }
         val (silenceBar, silenceValue) = silenceTimeout.slider(
@@ -3923,8 +6234,63 @@ class MainActivity : Activity() {
         silenceTimeoutSlider = silenceBar
         silenceTimeoutValue = silenceValue
         silenceBar.contentDescription = L10n.t("無音で終了までの秒数", "Seconds until silence ends the call")
+        // layout52: mic level counted as voice for the
+        // silence clock. Slider is threshold/10 (5-200);
+        // lower = more sensitive. Raise it when aircon or
+        // other room noise keeps resetting the timer.
+        val micThreshold = row(L10n.t("マイク感度（初期値 400）", "Mic sensitivity (default 400)"))
+        val (micBar, micValue) = micThreshold.slider(
+            EchoMuseRuntime.MIC_VOICE_THRESHOLD_MIN / 10,
+            EchoMuseRuntime.MIC_VOICE_THRESHOLD_MAX / 10,
+            EchoMuseRuntime.state.value.micVoiceThreshold / 10,
+            format = { p -> "${p * 10}" },
+        ) { p -> EchoMuseRuntime.setMicVoiceThreshold(p * 10) }
+        micThresholdSlider = micBar
+        micThresholdValue = micValue
+        micBar.contentDescription = L10n.t("マイク感度（無音判定）", "Mic sensitivity for silence detection")
+        // layout63: visible row counts per widget. Saved to
+        // ui prefs; geometry applies on next layout rebuild
+        // (rotate or restart).
+        val annivRowSetting = row(L10n.t("今日は何の日 行数（初期値 3行）", "Anniversary rows (default 3)"))
+        annivRowSetting.slider(
+            1, 8, annivRows(),
+            format = { p -> if (L10n.english) "$p" else "${p}行" },
+        ) { p -> uiPrefs().edit().putInt("anniv_rows", p).apply() }
+        val calRowSetting = row(L10n.t("予定 行数（初期値 3行）", "Schedule rows (default 3)"))
+        calRowSetting.slider(
+            1, 8, calRows(),
+            format = { p -> if (L10n.english) "$p" else "${p}行" },
+        ) { p -> uiPrefs().edit().putInt("cal_rows", p).apply() }
+        val stickyRowSetting = row(L10n.t("付箋 行数（初期値 3行）", "Sticky rows (default 3)"))
+        stickyRowSetting.slider(
+            1, 8, uiPrefs().getInt("sticky_rows", 3).coerceIn(1, 8),
+            format = { p -> if (L10n.english) "$p" else "${p}行" },
+        ) { p -> uiPrefs().edit().putInt("sticky_rows", p).apply() }
+        val stickyColorRow = row(L10n.t("付箋の文字色", "Sticky text color"))
+        val stickyColorNames = listOf(
+            "pink" to L10n.t("ピンク", "Pink"),
+            "white" to L10n.t("白", "White"),
+            "yellow" to L10n.t("黄", "Yellow"),
+            "cyan" to L10n.t("水色", "Cyan"),
+            "green" to L10n.t("緑", "Green"),
+        )
+        lateinit var stickyColorBtn: TextView
+        stickyColorBtn = stickyColorRow.option(
+            stickyColorNames.firstOrNull {
+                it.first == uiPrefs().getString("sticky_text_color", "pink")
+            }?.second ?: stickyColorNames[0].second,
+        ) {
+            val cur = uiPrefs().getString("sticky_text_color", "pink")
+            val idx = stickyColorNames.indexOfFirst { it.first == cur }
+            val next = stickyColorNames[(idx + 1) % stickyColorNames.size]
+            uiPrefs().edit().putString("sticky_text_color", next.first).apply()
+            stickyColorBtn.text = next.second
+            if (::pinnedNoticeView.isInitialized) {
+                pinnedNoticeView.setTextColor(stickyTextColor())
+            }
+        }
         // Call caption text size: slider 50-200%.
-        val captionScale = row(L10n.t("字幕サイズ", "Caption size"))
+        val captionScale = row(L10n.t("字幕サイズ（初期値 100%）", "Caption size (default 100%)"))
         val (captionBar, captionValue) = captionScale.slider(
             EchoMuseRuntime.CAPTION_SCALE_MIN_PERCENT,
             EchoMuseRuntime.CAPTION_SCALE_MAX_PERCENT,
@@ -3937,7 +6303,7 @@ class MainActivity : Activity() {
         // Countdown frame: from how many seconds before the
         // silence hangup the perimeter frame appears (0 =
         // never), its stroke width, and its color.
-        val frameLead = row(L10n.t("カウントダウン枠", "Countdown frame"))
+        val frameLead = row(L10n.t("カウントダウン枠（初期値 5秒前）", "Countdown frame (default 5s)"))
         val (leadBar, leadValue) = frameLead.slider(
             0, EchoMuseRuntime.COUNTDOWN_FRAME_LEAD_MAX_SEC,
             EchoMuseRuntime.state.value.countdownFrameLeadSec,
@@ -3946,7 +6312,7 @@ class MainActivity : Activity() {
         frameLeadSlider = leadBar
         frameLeadValue = leadValue
         leadBar.contentDescription = L10n.t("カウントダウン枠を出すタイミング", "When to show the countdown frame")
-        val frameWidth = row(L10n.t("枠の太さ", "Frame width"))
+        val frameWidth = row(L10n.t("枠の太さ（初期値 9dp）", "Frame width (default 9dp)"))
         val (widthBar, widthValue) = frameWidth.slider(
             EchoMuseRuntime.COUNTDOWN_FRAME_WIDTH_MIN_DP,
             EchoMuseRuntime.COUNTDOWN_FRAME_WIDTH_MAX_DP,
@@ -3987,6 +6353,135 @@ class MainActivity : Activity() {
             setOnClickListener { EchoMuseRuntime.setBoardEnabled(isChecked) }
         }
         row(L10n.t("天気・警報", "Weather & alerts")).addView(boardSwitch, switchW, switchH)
+        // layout44: top menu auto-hide (both orientations). A
+        // UI-local preference, applied immediately: turning it
+        // off pins the menu visible; turning it on shows it
+        // briefly and then hides it as usual.
+        menuAutoHideSwitch = android.widget.Switch(context).apply {
+            contentDescription = L10n.t("メニューを自動で隠す", "Auto-hide menu")
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(mint, Color.LTGRAY))
+            switchMinWidth = switchMinW
+            setOnClickListener {
+                uiPrefs().edit().putBoolean("menu_auto_hide", isChecked).apply()
+                if (isChecked) showMenuBriefly() else setMenuShown(true)
+            }
+        }
+        row(L10n.t("メニューを自動で隠す", "Auto-hide menu"))
+            .addView(menuAutoHideSwitch, switchW, switchH)
+        // layout67: per-widget show/hide (avatar excluded).
+        for ((id, ja, en) in listOf(
+            Triple("clock", "時計を表示", "Show clock"),
+            Triple("weather", "今日の天気を表示", "Show today's weather"),
+            Triple("weekly", "週間予報を表示", "Show weekly forecast"),
+            Triple("precip", "これから2時間を表示", "Show next 2 hours"),
+            Triple("anniv", "今日は何の日を表示", "Show anniversaries"),
+            Triple("calendar", "予定を表示", "Show schedule"),
+            Triple("sticky", "付箋を表示", "Show sticky note"),
+            Triple("talk", "タップして話すを表示", "Show talk button"),
+            Triple("news", "ニュースを表示", "Show news"),
+            Triple("stock", "株価を表示", "Show stocks"),
+            Triple("chart1", "株価チャート1を表示", "Show chart 1"),
+            Triple("chart2", "株価チャート2を表示", "Show chart 2"),
+            Triple("chart3", "株価チャート3を表示", "Show chart 3"),
+        )) {
+            val sw = android.widget.Switch(context).apply {
+                contentDescription = L10n.t(ja, en)
+                isChecked = showWidget(id)
+                thumbTintList = android.content.res.ColorStateList(
+                    arrayOf(
+                        intArrayOf(android.R.attr.state_checked), intArrayOf(),
+                    ),
+                    intArrayOf(mint, Color.LTGRAY),
+                )
+                switchMinWidth = switchMinW
+                setOnClickListener {
+                    uiPrefs().edit().putBoolean("show_$id", isChecked).apply()
+                    applyShowPrefs()
+                }
+            }
+            row(L10n.t(ja, en)).addView(sw, switchW, switchH)
+        }
+        val stockCodesRow = row(
+            L10n.t("株価の銘柄（カンマ区切り）", "Stock symbols (comma-separated)"),
+        )
+        stockCodesRow.option(L10n.t("編集", "Edit")) {
+            val input = EditText(context).apply {
+                setText(stockCodes())
+                setSingleLine(false)
+            }
+            android.app.AlertDialog.Builder(context)
+                .setTitle(L10n.t("株価の銘柄", "Stock symbols"))
+                .setMessage(
+                    L10n.t(
+                        "カンマ区切りで入力。日本株は7203.Tのように.Tを付けてね。",
+                        "Comma-separated. Japanese stocks need .T, e.g. 7203.T.",
+                    ),
+                )
+                .setView(input)
+                .setPositiveButton(L10n.t("保存", "Save")) { _, _ ->
+                    uiPrefs().edit()
+                        .putString("stock_codes", input.text.toString().trim())
+                        .apply()
+                    refreshTickers()
+                }
+                .setNegativeButton(L10n.t("キャンセル", "Cancel"), null)
+                .show()
+        }
+        listOf("chart1", "chart2", "chart3").forEachIndexed { i, id ->
+            val chartRow = row(
+                L10n.t(
+                    "チャート${i + 1}：${chartSymbol(id)}（${chartTf(id)}）",
+                    "Chart ${i + 1}: ${chartSymbol(id)} (${chartTf(id)})",
+                ),
+            )
+            chartRow.option(L10n.t("銘柄", "Symbol")) {
+                val input = EditText(context).apply { setText(chartSymbol(id)) }
+                android.app.AlertDialog.Builder(context)
+                    .setTitle(L10n.t("銘柄コード", "Symbol"))
+                    .setMessage(
+                        L10n.t(
+                            "日本株は7203.Tのように.Tを付けてね。",
+                            "Japanese stocks need .T, e.g. 7203.T.",
+                        ),
+                    )
+                    .setView(input)
+                    .setPositiveButton(L10n.t("保存", "Save")) { _, _ ->
+                        uiPrefs().edit()
+                            .putString("chart_symbol_$id", input.text.toString().trim())
+                            .apply()
+                        refreshCharts()
+                    }
+                    .setNegativeButton(L10n.t("キャンセル", "Cancel"), null)
+                    .show()
+            }
+            lateinit var typeBtn: TextView
+            typeBtn = chartRow.option(
+                if (uiPrefs().getString("chart_type_$id", "line") == "candle") {
+                    L10n.t("ローソク", "Candle")
+                } else {
+                    L10n.t("ライン", "Line")
+                },
+            ) {
+                val cur = uiPrefs().getString("chart_type_$id", "line")
+                val nextType = if (cur == "candle") "line" else "candle"
+                uiPrefs().edit().putString("chart_type_$id", nextType).apply()
+                typeBtn.text = if (nextType == "candle") {
+                    L10n.t("ローソク", "Candle")
+                } else {
+                    L10n.t("ライン", "Line")
+                }
+                refreshCharts()
+            }
+            lateinit var tfBtn: TextView
+            tfBtn = chartRow.option(chartTf(id)) {
+                val tfs = listOf("1h", "4h", "1d", "1wk", "1mo")
+                val next = tfs[(tfs.indexOf(chartTf(id)) + 1) % tfs.size]
+                uiPrefs().edit().putString("chart_tf_$id", next).apply()
+                tfBtn.text = next
+                refreshCharts()
+            }
+        }
         // Board region: three list buttons (prefecture / forecast
         // area / municipality). Each tap opens a single-choice
         // list dialog (the old cycle-on-tap made reaching a far
@@ -4339,6 +6834,230 @@ class MainActivity : Activity() {
             setOnClickListener { confirmExitApp() }
         }
         content.place(exitButton, (canvasW - exitW) / 2, exitY, exitW, exitH)
+        // layout78/80: category filter bar pinned under the
+        // header. 設定 first (language at its head, plus
+        // 常時全面 and エコー対策), then 通話/待受/株価/
+        // カメラ・防犯. Initial category is 設定 (index 0).
+        // Continuation rows carry their parent row's title
+        // (see settingsRows), so sub-lines stay with parents.
+        val categories = listOf(
+            L10n.t("マニュアル", "Manual") to emptyList(),
+            L10n.t("設定", "Settings") to listOf(
+                "言語", "Bluetooth", "トークン", "バージョン", "ログ",
+                "エコー", "常時全面",
+            ),
+            L10n.t("通話", "Call") to listOf(
+                "経路", "Hey Muse", "セッション", "無音", "マイク感度",
+                "字幕", "カウントダウン", "枠の",
+            ),
+            L10n.t("待受", "Standby") to listOf(
+                "表示", "行数", "文字色", "天気", "地域", "カレンダー",
+                "背景", "メニュー", "宛先", "夜間",
+            ),
+            L10n.t("株価", "Stocks") to listOf("株価", "チャート"),
+            L10n.t("カメラ・防犯", "Camera") to listOf(
+                "撮影", "写真", "遠隔", "防犯", "検知", "カメラ", "警報",
+                "送信",
+            ),
+        )
+        fun categoryOf(title: String): Int {
+            categories.forEachIndexed { i, (_, keys) ->
+                if (keys.any { title.contains(it) }) return i
+            }
+            return 1
+        }
+        val catBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(0xFF11172E.toInt())
+        }
+
+        // layout82: in-settings manual. First category; big
+        // text, table of contents buttons jump to sections.
+        val manualSections = listOf(
+            L10n.t("話しかけ方", "Talking to Muse") to L10n.t(
+                "「タップして話す」ボタンを押すか、「Hey Muse」と呼びかけると通話が始まります。\n・通話の開始はこの2つだけです。アバターや他の場所を触っても始まりません。\n・起動した直後でも「Hey Muse」は聞き取ります。接続が終わる前でも大丈夫です。\n・話し終わってしばらく黙ると、自動で通話が終わります。時間は設定の「通話」で変えられます。\n・エアコンの音などで無音判定が止まるときは、「通話」のマイク感度を大きくしてみてください。",
+                "Tap the \"Tap to talk\" button, or say \"Hey Muse\" to start a call.\n- These are the only two ways to start; touching the avatar or elsewhere does nothing.\n- \"Hey Muse\" works right after startup, even before connecting finishes.\n- Staying silent for a while ends the call automatically. Adjust the time under Call settings.\n- If room noise keeps resetting the silence timer, raise Mic sensitivity under Call.",
+            ),
+            L10n.t("画面の並べ替え", "Arranging widgets") to L10n.t(
+                "待受画面をダブルタップすると配置パネルが出ます（横画面）。\n・ウィジェットをドラッグで好きな場所へ動かせます。\n・選んだウィジェットは大きさ（50〜200%）、背景色、濃さ（透過率）を変えられます。\n・配置パネル自体も「ドラッグで移動」の文字を掴んで動かせます。\n・「デフォルトに戻す」は確認が出てから全部戻ります。\n・縦画面はダブルタップで並べ替えモードになり、ドラッグで順番を入れ替えられます。色と濃さもそこで変えられます。",
+                "Double-tap the standby screen to open the layout panel (landscape).\n- Drag widgets anywhere you like.\n- The selected widget can change size (50-200%), background colour and opacity.\n- Drag the panel itself by its \"Drag to move\" label.\n- \"Reset to default\" asks first, then resets everything.\n- In portrait, double-tap opens reorder mode: drag to change the order, and change colour/opacity there too.",
+            ),
+            L10n.t("表示オン・オフと行数", "Showing/hiding & rows") to L10n.t(
+                "設定の「待受」で、時計・天気・週間予報・これから2時間・今日は何の日・予定・付箋・タップして話すなどを個別に出したり隠したりできます。\n・「今日は何の日」「予定」「付箋」は表示する行数（1〜8行）を選べます。多いときは自動で滑らかにスクロールします。\n・行数を変えたら、一度画面を回転するか再起動すると反映されます。",
+                "Under Standby settings you can show or hide each widget: clock, weather, weekly forecast, next 2 hours, anniversary, schedule, sticky note, tap-to-talk and more.\n- Anniversary, schedule and sticky note rows can be 1-8; overflow scrolls smoothly on its own.\n- After changing rows, rotate the screen or restart once to apply.",
+            ),
+            L10n.t("付箋（メモ）", "Sticky note") to L10n.t(
+                "付箋は複数件貼れます。頼むたびに1件ずつ増えて、多いときはスクロールします（最大20件）。\n・メインのチャットで自分のMuseに「付箋に○○って書いて」「メモ帳に○○」と頼むと、この端末の付箋に追加されます。\n・1件だけ消したいときは「付箋の○○を消して」と頼んでください。全部消すときは「付箋を全部消して」です。\n・行数と文字色（ピンク・白・黄・水色・緑）は設定の「待受」で変えられます。",
+                "Sticky notes hold multiple items; each request adds one and overflow scrolls (max 20).\n- In your main chat, ask your Muse \"write XX on the sticky note\" and it is added here.\n- Ask \"remove XX from the sticky notes\" for one item, or clear all to remove everything.\n- Rows and text colour (pink/white/yellow/cyan/green) are under Standby settings.",
+            ),
+            L10n.t("ニュース・株価・チャート", "News, stocks & charts") to L10n.t(
+                "ニュース帯・株価帯・株価チャート3窓は、最初はオフです。設定の「待受」と「株価」でオンにできます。\n・株価の銘柄はカンマ区切りで編集できます。日本株は「7203.T」のように .T を付けてください。\n・チャートは窓ごとに銘柄・足（1時間／4時間／日足／週足／月足）・ライン／ローソク（日本式：上がると赤、下がると青）を選べます。\n・株価は無料データなので、少し遅れて表示されることがあります。",
+                "The news ticker, stock ticker and 3 chart windows start off; turn them on under Standby and Stocks settings.\n- Stock symbols are comma-separated. Japanese stocks need .T, e.g. 7203.T.\n- Each chart picks its symbol, timeframe (1h/4h/1d/1wk/1mo) and line/candle (Japanese style: red up, blue down).\n- Prices come from a free feed and may be delayed.",
+            ),
+            L10n.t("カメラ・防犯", "Camera & security") to L10n.t(
+                "・写真：メインのチャットで「写真撮って」「見て」と頼むと、インカメラで撮って返事が来ます。\n・遠隔撮影：離れた場所からでもメインのチャット経由で撮れます。連写枚数・間隔・画質は設定の「カメラ・防犯」で変えられます。\n・防犯モード：オンにすると動きを検知して連写をメインへ送ります。明示的に切るまでオンのままです。警報音声、検知感度、1日の送信上限も同じ場所で設定できます。\n・警報帯は画面の一番下に固定で出ます。",
+                "- Photo: ask in your main chat to take a photo / look, and the front camera replies.\n- Remote capture works from afar via the main chat; burst count, interval and quality are under Camera settings.\n- Security mode detects motion and sends bursts to your main chat; it stays on until you turn it off. Alarm voice, sensitivity and daily send limit are in the same place.\n- The alert band is fixed at the very bottom of the screen.",
+            ),
+            L10n.t("エコー対策", "Echo guard") to L10n.t(
+                "タブレットなどでMuseの声をマイクが拾って会話がループするときは、設定の「設定」にある「エコー対策」をオンにしてください。\n・Museが話している間はマイクの音を送らなくなるので、途中で割り込んで話すことはできなくなります。\n・最初はオフです。スマホで問題なければオフのままで大丈夫です。",
+                "If the device picks up Muse's own voice and the conversation loops (common on tablets), turn on Echo guard under Settings.\n- While Muse speaks, mic audio is not sent, so you cannot interrupt mid-sentence.\n- It starts off; leave it off if your phone works fine.",
+            ),
+            L10n.t("画面固定", "Screen pinning") to L10n.t(
+                "このアプリは起動すると自動で画面固定（アプリ固定）に入ります。縦でも横でも固定され、スクリーンセーバー等に邪魔されません。\n・解除したいときは設定の「設定」で「常時全面」をオフにしてください。\n・固定を外すときにPINを聞かれるのはAndroid標準の本人確認で、アプリ側では消せません。置きっぱなし専用端末なら、端末の画面ロックを「なし」か「スワイプ」にすると聞かれなくなります。",
+                "The app pins itself on startup, in both orientations, so screen savers cannot interrupt it.\n- To unpin, turn off \"Always fullscreen\" under Settings.\n- The PIN asked when unpinning is Android's own check and cannot be removed by the app. On a dedicated device, set the device lock to None/Swipe to avoid it.",
+            ),
+            L10n.t("連携・トークン", "Pairing & token") to L10n.t(
+                "・トークンは、この端末があなたのMuseとつながるための合言葉です。パスワードと同じなので、人に見せたりSNSやチャットに貼ったりしないでください。\n・発行はスマホやPCで gadgets.muse.ai/settings/sdk-tokens から。\n・ペアリングはMuseアプリの「設定 → デバイス」で、一番下までスクロールして「コミュニティデバイスを許可」をオンにし、右上の「＋」からこの端末を選んでください。",
+                "- The token is the passphrase linking this device to your Muse. Treat it like a password: never share it.\n- Issue one at gadgets.muse.ai/settings/sdk-tokens.\n- To pair: in the Muse app, Settings -> Devices, scroll to the bottom, turn on \"Allow community devices\", then tap + at top right and pick this device.",
+            ),
+            L10n.t("困ったとき", "If you get stuck") to L10n.t(
+                "分からなくなったら、自分のMuseに聞いてください。画面の写真を送ると伝わりやすいです。\n・このアプリは、出来上がりをそのまま使うことも、自分のMuseに「あれ直して、これ直して」と頼んで自由に変更することもできます。あなたの好みに合わせたKiosk Museに育ててください。",
+                "If you get stuck, ask your own Muse. Sending a photo of the screen helps.\n- Use this app as-is, or ask your Muse to change anything you like and grow your own Kiosk Muse.",
+            ),
+        )
+        val manualLayout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(marginX, 0, marginX, if (portraitMode) spx(80) else 40)
+        }
+        val manualScroll = ScrollView(context).apply {
+            visibility = View.GONE
+            setBackgroundColor(0xFF11172E.toInt())
+            addView(manualLayout, FrameLayout.LayoutParams(canvasW, WRAP_CONTENT))
+        }
+        place(
+            manualScroll, 0, firstRowY, canvasW, canvasH - firstRowY,
+        )
+        val manualTitleSize = if (portraitMode) spx(46) else 24
+        val manualBodySize = if (portraitMode) spx(40) else 20
+        val tocTitle = label(
+            L10n.t("目次（押すと飛びます）", "Contents (tap to jump)"),
+            manualTitleSize, true,
+        )
+        manualLayout.addView(
+            tocTitle,
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = if (portraitMode) spx(24) else 12
+                bottomMargin = if (portraitMode) spx(20) else 10
+            },
+        )
+        val sectionViews = mutableListOf<TextView>()
+        var tocRow: LinearLayout? = null
+        manualSections.forEachIndexed { i, (title, _) ->
+            if (i % 2 == 0) {
+                tocRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                manualLayout.addView(
+                    tocRow,
+                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+                )
+            }
+            val btn = label("${i + 1}. $title", optTextSize, true).apply {
+                gravity = Gravity.CENTER
+                maxLines = 1
+                setAutoSizeTextTypeUniformWithConfiguration(
+                    10, optTextSize, 1,
+                    android.util.TypedValue.COMPLEX_UNIT_PX,
+                )
+                setPadding(optPadCompact / 2, 0, optPadCompact / 2, 0)
+                background = roundedBg(0x12FFFFFF, optRadius, 0x2BFFFFFF, 1)
+                isClickable = true
+                setOnClickListener {
+                    val target = sectionViews.getOrNull(i) ?: return@setOnClickListener
+                    manualScroll.post {
+                        manualScroll.smoothScrollTo(0, target.top)
+                    }
+                }
+            }
+            tocRow?.addView(
+                btn,
+                LinearLayout.LayoutParams(0, optH, 1f).apply {
+                    marginStart = if (i % 2 == 0) 0 else optMargin
+                    bottomMargin = optMargin
+                },
+            )
+        }
+        manualSections.forEachIndexed { i, (title, body) ->
+            val head = label("${i + 1}. $title", manualTitleSize, true).apply {
+                setTextColor(0xFF7DE8D4.toInt())
+            }
+            sectionViews.add(head)
+            manualLayout.addView(
+                head,
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                    topMargin = if (portraitMode) spx(56) else 28
+                    bottomMargin = if (portraitMode) spx(16) else 8
+                },
+            )
+            manualLayout.addView(
+                label(body, manualBodySize).apply {
+                    setTextColor(0xFFE8ECF8.toInt())
+                    setLineSpacing(
+                        if (portraitMode) spx(14).toFloat() else 6f, 1f,
+                    )
+                },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+            )
+        }
+
+        val catButtons = mutableListOf<TextView>()
+        fun applyCategory(index: Int) {
+            var y = firstRowY
+            for ((title, line) in settingsRows) {
+                val show = categoryOf(title) == index
+                line.visibility = if (show) View.VISIBLE else View.GONE
+                if (show) {
+                    val lp = line.layoutParams as FrameLayout.LayoutParams
+                    lp.topMargin = y
+                    line.layoutParams = lp
+                    y += rowPitch
+                }
+            }
+            exitButton.visibility =
+                if (index == 1) View.VISIBLE else View.GONE
+            manualScroll.visibility =
+                if (index == 0) View.VISIBLE else View.GONE
+            if (exitButton.visibility == View.VISIBLE) {
+                val lp = exitButton.layoutParams as FrameLayout.LayoutParams
+                lp.topMargin = y
+                exitButton.layoutParams = lp
+            }
+            catButtons.forEachIndexed { i, btn ->
+                btn.background = roundedBg(
+                    if (i == index) 0xFF2E7D6B.toInt() else 0x12FFFFFF,
+                    optRadius, 0x2BFFFFFF, 1,
+                )
+            }
+            scroll.scrollTo(0, 0)
+        }
+        categories.forEachIndexed { i, (name, _) ->
+            val btn = label(name, optTextSize, true).apply {
+                gravity = Gravity.CENTER
+                maxLines = 1
+                setAutoSizeTextTypeUniformWithConfiguration(
+                    10, optTextSize, 1,
+                    android.util.TypedValue.COMPLEX_UNIT_PX,
+                )
+                setPadding(optPadCompact / 2, 0, optPadCompact / 2, 0)
+                background = roundedBg(0x12FFFFFF, optRadius, 0x2BFFFFFF, 1)
+                isClickable = true
+                setOnClickListener { applyCategory(i) }
+            }
+            catButtons.add(btn)
+            catBar.addView(
+                btn,
+                LinearLayout.LayoutParams(WRAP_CONTENT, optH).apply {
+                    marginStart = optMargin
+                },
+            )
+        }
+        place(
+            catBar, marginX,
+            if (portraitMode) spx(150) else 58,
+            contentW, if (portraitMode) spx(90) else 40,
+        )
+        applyCategory(1)
     }
 
     /** Confirmation + clean exit (layout35). Unpins the task
@@ -4347,7 +7066,7 @@ class MainActivity : Activity() {
      *  foreground service, and finishes. Pairing/settings stay
      *  on disk, so relaunching works as usual. */
     private fun confirmExitApp() {
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(L10n.t("アプリを終了しますか？", "Quit the app?"))
             .setMessage(
                 L10n.t("通話や防犯モードも止まります。\n", "Calls and security mode will also stop.\n") +
@@ -4673,13 +7392,13 @@ class MainActivity : Activity() {
         container.addView(counterText)
         container.addView(input)
 
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(L10n.t("Muse Gadget SDKトークンを入力", "Enter Muse Gadget SDK token"))
             .setView(container)
             .setPositiveButton(L10n.t("保存", "Save")) { _, _ ->
                 val res = EchoMuseRuntime.setSdkToken(input.text.toString())
                 if (res.isFailure) {
-                    AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                         .setTitle(L10n.t("トークン形式エラー", "Token format error"))
                         .setMessage(res.exceptionOrNull()?.message ?: L10n.t("無効なトークンです", "Invalid token"))
                         .setPositiveButton(L10n.t("再入力", "Retry")) { _, _ -> showTokenInputDialog() }
@@ -4758,7 +7477,7 @@ class MainActivity : Activity() {
         container.addView(input)
         container.addView(counter)
         refreshCounter()
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(L10n.t("予定カレンダー (ICS)", "Schedule calendar (ICS)"))
             .setView(container)
             .setPositiveButton(L10n.t("保存", "Save"), null)
@@ -4823,7 +7542,7 @@ class MainActivity : Activity() {
         container.addView(labelInput)
         container.addView(idInput)
         container.addView(counter)
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(L10n.t("宛先チャット", "Destination chat"))
             .setView(container)
             .setPositiveButton(L10n.t("保存", "Save"), null)
@@ -4864,7 +7583,7 @@ class MainActivity : Activity() {
     ) {
         if (options.isEmpty()) {
             EchoMuseRuntime.ensureBoardRegionOptions()
-            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(title)
                 .setMessage(emptyMessage)
                 .setPositiveButton("OK", null)
@@ -4877,7 +7596,7 @@ class MainActivity : Activity() {
             options.map { it.name }.toTypedArray()
         val checked = options.indexOfFirst { it.code == currentCode }
             .let { if (it < 0) (if (includeNone) 0 else -1) else it + offset }
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(title)
             .setSingleChoiceItems(items, checked) { d, which ->
                 onSelect(if (includeNone && which == 0) null else options[which - offset])
@@ -4934,7 +7653,7 @@ class MainActivity : Activity() {
     private fun showDestinationDeleteDialog() {
         val entries = EchoMuseRuntime.destinationEntries()
         if (entries.isEmpty()) {
-            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(L10n.t("宛先チャットを削除", "Delete destination chat"))
                 .setMessage(L10n.t("登録されている宛先チャットはありません。", "No destination chats registered."))
                 .setPositiveButton("OK", null)
@@ -4947,13 +7666,13 @@ class MainActivity : Activity() {
         val items = entries.map {
             it.label + if (it.id == selectedId) L10n.t("（選択中）", " (selected)") else ""
         }.toTypedArray()
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(L10n.t("削除する宛先チャット", "Destination chat to delete"))
             .setItems(items) { _, which ->
                 val entry = entries[which]
                 confirmShown = true
                 settingsDialogOpen = true
-                val confirm = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                val confirm = AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle(L10n.t("宛先チャットを削除", "Delete destination chat"))
                     .setMessage(
                         L10n.t(
@@ -4994,7 +7713,7 @@ class MainActivity : Activity() {
     private fun showSlideshowPinDialog() {
         val st = EchoMuseRuntime.state.value
         if (st.slideshowCount == 0) {
-            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(L10n.t("背景写真", "Background photos"))
                 .setMessage(L10n.t("写真が登録されていません。Web設定ページから追加してください。", "No photos registered. Add them from the web setup page."))
                 .setPositiveButton("OK", null)
@@ -5006,7 +7725,7 @@ class MainActivity : Activity() {
         val items = arrayOf(L10n.t("固定しない（スライドショー）", "No pin (slideshow)")) + sizes.mapIndexed { i, bytes ->
             "写真 ${i + 1}（${(bytes + 1023) / 1024} KB）"
         }
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(L10n.t("固定する写真", "Photo to pin"))
             .setSingleChoiceItems(items, st.slideshowPinnedIndex + 1) { d, which ->
                 EchoMuseRuntime.setSlideshowPinned(if (which == 0) null else which - 1)
@@ -5027,7 +7746,7 @@ class MainActivity : Activity() {
     private fun showSlideshowDeleteDialog() {
         val st = EchoMuseRuntime.state.value
         if (st.slideshowCount == 0) {
-            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(L10n.t("背景写真", "Background photos"))
                 .setMessage(L10n.t("写真が登録されていません。Web設定ページから追加してください。", "No photos registered. Add them from the web setup page."))
                 .setPositiveButton("OK", null)
@@ -5041,7 +7760,7 @@ class MainActivity : Activity() {
                 if (i == st.slideshowPinnedIndex) "・固定中" else ""
         }.toTypedArray()
         val checked = BooleanArray(sizes.size)
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(L10n.t("背景写真を削除", "Delete background photos"))
             .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
                 checked[which] = isChecked
@@ -5498,6 +8217,7 @@ class MainActivity : Activity() {
         )
 
         standbyContainer.visibility = if (stage == ScreenStage.STANDBY) View.VISIBLE else View.GONE
+        pollMenuVisibility()
         callContainer.visibility = if (stage == ScreenStage.CALL) View.VISIBLE else View.GONE
         setupContainer.visibility = if (stage == ScreenStage.SETUP) View.VISIBLE else View.GONE
 
@@ -5520,12 +8240,13 @@ class MainActivity : Activity() {
     // settings overlay stays reachable, so the user can turn it off at any time.
     // On builds where lock task is unavailable this silently falls back to normal.
     private fun applyKioskMode(enabled: Boolean) {
-        // Phones never pin the app: the user must be able to leave
-        // the standby screen and use the phone normally.
-        if (portraitMode) return
         try {
             val am = getSystemService(ActivityManager::class.java) ?: return
             val locked = am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
+            // layout59: always pinned (both orientations)
+            // unless turned off in settings. The manual pin
+            // button was removed: exiting pin asks for the
+            // device PIN anyway, so toggling was a hassle.
             if (enabled && !locked) {
                 try {
                     startLockTask()
@@ -5590,22 +8311,25 @@ class MainActivity : Activity() {
                 else -> 109
             }
             talk.setPadding(inset, 0, inset, 0)
-            if (portraitMode) {
-                talk.background = roundedBg(if (blocked) 0x20FFFFFF else mint, 37f)
-                talk.setTextColor(if (blocked) Color.WHITE else ink)
+            // layout22/23: the landscape talk pill is frosted
+            // translucent white (0x20FFFFFF) with white text/icon
+            // in every state, so it sits quietly with the other
+            // cards. layout43: portrait joins it -- the mint pill
+            // stood out too much against the card stack (owner
+            // request), so both orientations share the one look.
+            // layout49: in landscape edit mode the green outline
+            // is part of the pill background itself. As a
+            // foreground it was inset by the label's large
+            // horizontal padding and never showed on device.
+            val talkBg = landscapeWidgetColors["talk"] ?: 0x20FFFFFF
+            talk.background = if (landscapeEditMode && !portraitMode) {
+                roundedBg(talkBg, 37f, 0xFF3DD598.toInt(), 5)
             } else {
-                // layout22: landscape talk pill uses the same
-                // frosted translucent white (0x20FFFFFF) as the
-                // mic-off state, instead of the loud mint, so it
-                // sits quietly with the other cards. layout23:
-                // text/icon are white in every state -- the dark
-                // ink (and greyed blocked text) was hard to read
-                // on the real device.
-                talk.background = roundedBg(0x20FFFFFF, 37f)
-                talk.setTextColor(Color.WHITE)
+                roundedBg(talkBg, 37f)
             }
+            talk.setTextColor(Color.WHITE)
             if (blocked || st.errorSeverity != ErrorSeverity.NONE) talk.setCompoundDrawables(null, null, null, null)
-            else talk.icon(R.drawable.ic_mic, 30, if (portraitMode) ink else Color.WHITE)
+            else talk.icon(R.drawable.ic_mic, 30, Color.WHITE)
         }
         if (micState.tag != muted) {
             micState.tag = muted
@@ -5620,7 +8344,15 @@ class MainActivity : Activity() {
             )
             standbyNightBtn.contentDescription = if (st.nightDimEnabled) L10n.t("通常の明るさ", "Normal brightness") else L10n.t("夜間モード", "Night mode")
         }
-        pinnedNoticeView.text = st.pinnedNotice.ifEmpty { if (!st.linkConnected) st.linkStatusText else "" }
+        pinnedEmpty = st.pinnedNotice.isEmpty() && st.linkConnected
+        applyShowPrefs()
+        pinnedNoticeView.text = st.pinnedNotice.ifEmpty {
+            if (!st.linkConnected) {
+                st.linkStatusText
+            } else {
+                L10n.t("付箋はここに出ます", "Sticky notes show here")
+            }
+        }
         if (::destLabelView.isInitialized) {
             val destText = L10n.t("宛先：", "To: ") + st.destLabel
             if (destLabelView.text.toString() != destText) {
@@ -5638,8 +8370,13 @@ class MainActivity : Activity() {
                 standbyAvatarImage.visibility = View.GONE
             }
             showClip(standbyAvatarVideo, st.avatarAssets.idleClip, st.avatarAssets)
+            standbyPrimaryAction = { EchoMuseRuntime.startVoiceCall() }
+            // layout45 (owner decision): tapping the avatar disc
+            // does not start a call; like empty area it only
+            // toggles the menu. Only the talk pill starts one.
             standbyPrimaryCard.setOnClickListener {
-                EchoMuseRuntime.startVoiceCall()
+                if (menuAutoHideEnabled()) setMenuShown(!menuShown)
+                else setMenuShown(true)
             }
             standbyPrimaryCard.setOnLongClickListener(null)
         } else {
@@ -5648,12 +8385,21 @@ class MainActivity : Activity() {
             standbyAvatarImage.visibility = View.GONE
             standbyPrimaryTitle.text = st.errorMessage.ifEmpty { st.museName } +
                 if (st.errorSeverity == ErrorSeverity.NETWORK_WARNING) L10n.t("\n長押しでWi-Fi設定", "\nLong-press for Wi-Fi settings") else ""
-            standbyPrimaryCard.setOnClickListener {
+            standbyPrimaryAction = {
                 when (st.errorSeverity) {
                     ErrorSeverity.AUTH_REQUIRED -> EchoMuseRuntime.openSetupStep(2)
                     ErrorSeverity.NETWORK_WARNING -> EchoMuseRuntime.reconnectNow()
                     else -> EchoMuseRuntime.startVoiceCall()
                 }
+            }
+            // Error states keep the disc's recovery role
+            // (re-pair / reconnect, long-press Wi-Fi below);
+            // with no error and no avatar media it is still
+            // just empty area (menu toggle), per layout45.
+            standbyPrimaryCard.setOnClickListener {
+                if (st.errorSeverity != ErrorSeverity.NONE) standbyPrimaryAction.invoke()
+                else if (menuAutoHideEnabled()) setMenuShown(!menuShown)
+                else setMenuShown(true)
             }
             standbyPrimaryCard.setOnLongClickListener(null)
             if (st.errorSeverity == ErrorSeverity.NETWORK_WARNING) {
@@ -5669,6 +8415,295 @@ class MainActivity : Activity() {
 
     // ---- Standby board (weather / warnings) ----
 
+    private var newsTicker: TextView? = null
+    private var stockTicker: TextView? = null
+
+    private fun makeTicker(sizePx: Int): TextView = label("", sizePx).apply {
+        gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        isSingleLine = true
+        ellipsize = android.text.TextUtils.TruncateAt.MARQUEE
+        marqueeRepeatLimit = -1
+        isSelected = true
+        background = roundedBg(0x730A1536, 12f)
+        setPadding(16, 0, 16, 0)
+    }
+
+    private fun stockCodes(): String = uiPrefs().getString(
+        "stock_codes",
+        "^N225,7203.T,7974.T,9984.T,^GSPC,^IXIC,AAPL,NVDA,ANT",
+    ) ?: ""
+
+    private fun fetchText(url: String): String {
+        val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+        conn.connectTimeout = 8000
+        conn.readTimeout = 8000
+        return conn.inputStream.bufferedReader().readText()
+    }
+
+    private fun refreshTickers() {
+        Thread {
+            val news = runCatching {
+                val xml = fetchText("https://www.nhk.or.jp/rss/news/cat0.xml")
+                Regex("<item>.*?<title>(.*?)</title>", RegexOption.DOT_MATCHES_ALL)
+                    .findAll(xml).map { it.groupValues[1] }.take(15)
+                    .joinToString("　◆　")
+            }.getOrNull()
+            val stocks = runCatching {
+                stockCodes().split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    .joinToString("　◆　") { code ->
+                        val enc = java.net.URLEncoder.encode(code, "UTF-8")
+                        val json = runCatching {
+                            fetchText(
+                                "https://query1.finance.yahoo.com/v8/finance/chart/$enc?range=1d&interval=1d",
+                            )
+                        }.getOrElse { return@joinToString "$code -" }
+                        fun num(key: String) = Regex("\"$key\":([0-9.]+)")
+                            .find(json)?.groupValues?.get(1)?.toDoubleOrNull()
+                        val price = num("regularMarketPrice")
+                        val prev = num("chartPreviousClose") ?: num("previousClose")
+                        val name = Regex("\"shortName\":\"([^\"]+)\"")
+                            .find(json)?.groupValues?.get(1) ?: code
+                        if (price == null) {
+                            "$name -"
+                        } else {
+                            val diff = if (prev != null && prev != 0.0) {
+                                val pct = (price - prev) / prev * 100
+                                " (%+.2f%%)".format(pct)
+                            } else {
+                                ""
+                            }
+                            "$name ${"%,.2f".format(price)}$diff"
+                        }
+                    }
+            }.getOrNull()
+            runOnUiThread {
+                if (!news.isNullOrEmpty()) newsTicker?.text = news
+                if (!stocks.isNullOrEmpty()) stockTicker?.text = stocks
+                newsTicker?.isSelected = true
+                stockTicker?.isSelected = true
+            }
+        }.start()
+    }
+
+    private inner class ChartView(context: android.content.Context) : View(context) {
+        var title: String = ""
+        var points: List<Double> = emptyList()
+        var candles: List<DoubleArray> = emptyList()
+        var candleMode: Boolean = false
+        private val linePaint = android.graphics.Paint().apply {
+            color = 0xFF7DE8D4.toInt()
+            strokeWidth = 3f
+            style = android.graphics.Paint.Style.STROKE
+            isAntiAlias = true
+        }
+        private val textPaint = android.graphics.Paint().apply {
+            color = android.graphics.Color.WHITE
+            textSize = 15f
+            isAntiAlias = true
+        }
+
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            super.onDraw(canvas)
+            canvas.drawText(title, 14f, 22f, textPaint)
+            if (candleMode && candles.size >= 2) {
+                val lo = candles.minOf { it[2] }
+                val hi = candles.maxOf { it[1] }
+                val spanC = if (hi > lo) hi - lo else 1.0
+                val stepX = (width - 24f) / candles.size
+                val bodyW = maxOf(2f, stepX * 0.6f)
+                val paint = android.graphics.Paint().apply {
+                    strokeWidth = 2f
+                    isAntiAlias = true
+                }
+                candles.forEachIndexed { i, c ->
+                    val cx = 12f + stepX * (i + 0.5f)
+                    fun yy(v: Double) =
+                        34f + (height - 48f) * (1f - ((v - lo) / spanC).toFloat())
+                    val up = c[3] >= c[0]
+                    paint.color = if (up) 0xFFFF5252.toInt() else 0xFF448AFF.toInt()
+                    canvas.drawLine(cx, yy(c[1]), cx, yy(c[2]), paint)
+                    paint.style = android.graphics.Paint.Style.FILL
+                    canvas.drawRect(
+                        cx - bodyW / 2, yy(maxOf(c[0], c[3])),
+                        cx + bodyW / 2, yy(minOf(c[0], c[3])), paint,
+                    )
+                }
+                textPaint.textSize = 12f
+                canvas.drawText(
+                    "%,.2f".format(candles.last()[3]), 14f, height - 8f, textPaint,
+                )
+                textPaint.textSize = 15f
+                return
+            }
+            if (points.size < 2) {
+                canvas.drawText(
+                    L10n.t("取得中…", "Loading…"), 14f, height / 2f, textPaint,
+                )
+                return
+            }
+            val min = points.min()
+            val max = points.max()
+            val span = if (max > min) max - min else 1.0
+            val path = android.graphics.Path()
+            points.forEachIndexed { i, v ->
+                val x = 12f + (width - 24f) * i / (points.size - 1)
+                val y = 34f + (height - 48f) * (1f - ((v - min) / span).toFloat())
+                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            canvas.drawPath(path, linePaint)
+            textPaint.textSize = 12f
+            canvas.drawText("%,.2f".format(points.last()), 14f, height - 8f, textPaint)
+            textPaint.textSize = 15f
+        }
+    }
+
+    private val chartViews = mutableMapOf<String, ChartView>()
+
+    private fun chartSymbol(id: String): String = uiPrefs().getString(
+        "chart_symbol_$id",
+        when (id) {
+            "chart1" -> "^N225"
+            "chart2" -> "AAPL"
+            else -> "NVDA"
+        },
+    ) ?: ""
+
+    private fun chartTf(id: String): String =
+        uiPrefs().getString("chart_tf_$id", "1d") ?: "1d"
+
+    private fun refreshCharts() {
+        Thread {
+            for ((id, view) in chartViews) {
+                val symbol = chartSymbol(id)
+                val tf = chartTf(id)
+                val (range, interval) = when (tf) {
+                    "1h" -> "5d" to "60m"
+                    "4h" -> "1mo" to "60m"
+                    "1wk" -> "2y" to "1wk"
+                    "1mo" -> "5y" to "1mo"
+                    else -> "6mo" to "1d"
+                }
+                val data = runCatching {
+                    val enc = java.net.URLEncoder.encode(symbol, "UTF-8")
+                    val json = fetchText(
+                        "https://query1.finance.yahoo.com/v8/finance/chart/$enc?range=$range&interval=$interval",
+                    )
+                    val closes = Regex("\"close\":\\[([0-9.,null]+)\\]")
+                        .find(json)?.groupValues?.get(1)
+                        ?.split(",")?.mapNotNull { it.toDoubleOrNull() }
+                        .orEmpty()
+                    val name = Regex("\"shortName\":\"([^\"]+)\"")
+                        .find(json)?.groupValues?.get(1) ?: symbol
+                    fun arr(key: String) = Regex(
+                        "\"" + key + "\":\\[([0-9.,null]+)\\]",
+                    ).find(json)?.groupValues?.get(1)
+                        ?.split(",")?.map { it.toDoubleOrNull() }.orEmpty()
+                    val opens = arr("open")
+                    val highs = arr("high")
+                    val lows = arr("low")
+                    val closeVals = arr("close")
+                    var candleList = opens.indices.mapNotNull { i ->
+                        val o = opens.getOrNull(i)
+                        val h = highs.getOrNull(i)
+                        val l = lows.getOrNull(i)
+                        val c = closeVals.getOrNull(i)
+                        if (o != null && h != null && l != null && c != null) {
+                            doubleArrayOf(o, h, l, c)
+                        } else {
+                            null
+                        }
+                    }
+                    if (tf == "4h") {
+                        candleList = candleList.chunked(4).map { group ->
+                            doubleArrayOf(
+                                group.first()[0],
+                                group.maxOf { it[1] },
+                                group.minOf { it[2] },
+                                group.last()[3],
+                            )
+                        }
+                    }
+                    val pts = if (tf == "4h") {
+                        closes.chunked(4).map { it.last() }
+                    } else {
+                        closes
+                    }
+                    Triple(name, pts, candleList)
+                }.getOrNull()
+                if (data != null) {
+                    runOnUiThread {
+                        view.title = data.first + " (" + tf + ")"
+                        view.points = data.second
+                        view.candles = data.third
+                        view.candleMode =
+                            uiPrefs().getString("chart_type_" + id, "line") == "candle"
+                        view.invalidate()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun stickyTextColor(): Int = when (
+        uiPrefs().getString("sticky_text_color", "pink")
+    ) {
+        "white" -> android.graphics.Color.WHITE
+        "yellow" -> 0xFFFFD54F.toInt()
+        "cyan" -> 0xFF8ECBFF.toInt()
+        "green" -> 0xFFA5D6A7.toInt()
+        else -> 0xFFFF949A.toInt()
+    }
+
+    private fun startStickyAutoScroll(scroll: ScrollView) {
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        val step = object : Runnable {
+            override fun run() {
+                if (!scroll.isAttachedToWindow) return
+                val child = scroll.getChildAt(0)
+                val maxY = (child?.height ?: 0) - scroll.height
+                if (maxY > 0) {
+                    val next = scroll.scrollY + 1
+                    scroll.scrollTo(0, if (next > maxY + 40) 0 else next)
+                }
+                handler.postDelayed(this, 50)
+            }
+        }
+        scroll.post { handler.postDelayed(step, 2000) }
+    }
+
+    private fun applyShowPrefs() {
+        portraitStack?.let { stack -> stack.post { fitPortraitStack(stack) } }
+        val map = mutableMapOf<String, View>()
+        map.putAll(landscapeWidgets)
+        map.putAll(portraitWidgets)
+        if (::precipPanel.isInitialized) map["precip"] = precipPanel
+        if (::pinnedNoticeView.isInitialized) {
+            map["sticky"] = stickyWidget ?: pinnedNoticeView
+        }
+        for ((id, view) in map) {
+            if (id == "avatar") continue
+            if (!showWidget(id)) view.visibility = View.GONE
+        }
+        val editing = landscapeEditMode || reorderMode
+        if (showWidget("precip") && ::precipPanel.isInitialized) {
+            precipPanel.visibility =
+                if (editing || !lastPrecipText.isNullOrEmpty()) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                }
+        }
+        val stickyView = stickyWidget ?: if (::pinnedNoticeView.isInitialized) {
+            pinnedNoticeView
+        } else {
+            null
+        }
+        if (showWidget("sticky") && stickyView != null) {
+            stickyView.visibility = View.VISIBLE
+        }
+    }
+
     private fun renderBoard(st: EchoMuseUiState) {
         val board = st.board
         val enabled = st.boardEnabled && st.boardRegion != null
@@ -5676,14 +8711,20 @@ class MainActivity : Activity() {
         if (::weeklyHeading.isInitialized && weeklyHeading.text.toString() != heading) {
             weeklyHeading.text = heading
         }
+        applyShowPrefs()
         val precip = if (enabled) board.precipText else null
         if (precip != lastPrecipText) {
             lastPrecipText = precip
-            precipPanel.visibility = if (precip.isNullOrEmpty()) View.GONE else View.VISIBLE
-            if (!precip.isNullOrEmpty()) precipTextView.text = precip
+            precipPanel.visibility =
+                if (showWidget("precip")) View.VISIBLE else View.GONE
+            precipTextView.text = if (precip.isNullOrEmpty()) {
+                L10n.t("直近2時間の雨はありません", "No rain in the next 2 hours")
+            } else {
+                precip
+            }
             // The landscape anniversary card stretches under the
             // clock only while the precip panel is not there.
-            layoutLandscapeAnniv(wide = precip.isNullOrEmpty())
+            layoutLandscapeAnniv(wide = true)
         }
         val days: List<BoardDay> = if (enabled) board.weekly else emptyList()
         val weeklyKey = (if (L10n.english) "en|" else "ja|") + days.joinToString("|") {
@@ -5692,7 +8733,7 @@ class MainActivity : Activity() {
         }
         if (weeklyKey != lastWeeklyKey) {
             lastWeeklyKey = weeklyKey
-            weeklyPanel.visibility = if (days.isEmpty()) View.GONE else View.VISIBLE
+            weeklyPanel.visibility = if (days.isEmpty() || !showWidget("weekly")) View.GONE else View.VISIBLE
             days.take(7).forEachIndexed { i, day ->
                 val col = weeklyColumns[i]
                 col.root.visibility = View.VISIBLE
@@ -5822,6 +8863,13 @@ class MainActivity : Activity() {
         if (segments.isEmpty()) {
             infoBand.visibility = View.GONE
             infoBand.alpha = 1f
+            if (portraitMode) portraitStack?.requestLayout()
+            // Still arranging? The reserved-strip placeholder
+            // comes back once the warning clears.
+            if (reorderMode) portraitAlertPlaceholder?.visibility = View.VISIBLE
+            if (landscapeEditMode) {
+                landscapeAlertPlaceholder?.visibility = View.VISIBLE
+            }
             setPortraitBandOffset(false)
             setWeeklyBandOffset(false)
             setLeftBandOffset(false)
@@ -5831,6 +8879,9 @@ class MainActivity : Activity() {
         infoBand.setBandStyle(level == BoardAlertLevel.WARNING)
         infoBand.alpha = 1f
         infoBand.visibility = View.VISIBLE
+        // A real warning replaces the edit-mode placeholder.
+        portraitAlertPlaceholder?.visibility = View.GONE
+        landscapeAlertPlaceholder?.visibility = View.GONE
         if (portraitMode) {
             // Phone: the warning is a static card inserted into the
             // stack; the cards below simply shift down. No marquee
@@ -5839,6 +8890,8 @@ class MainActivity : Activity() {
             infoBand.background = roundedBg(bg, 36f)
             infoBand.setSegmentText(segments.joinToString("　"))
             infoBand.setCentered(true)
+            // Re-fit the stack above the bottom-fixed band.
+            portraitStack?.requestLayout()
             return
         }
         setPortraitBandOffset(true)
@@ -5868,14 +8921,14 @@ class MainActivity : Activity() {
                 val text = segments[segIdx % segments.size]
                 infoBand.setSegmentText(text)
                 val textW = infoBand.textWidthPx()
-                if (textW <= 960f - 48f) {
+                if (textW <= landscapeCanvasW - 48f) {
                     infoBand.setCentered(true)
                     pause(if (segments.size > 1) 6_000L else 1_000L)
                 } else {
                     infoBand.setCentered(false)
                     infoBand.setScrollOffset(0f)
                     pause(2_000L)
-                    val distance = textW - 960f + 64f
+                    val distance = textW - landscapeCanvasW + 64f
                     val stepMs = 33L
                     val stepPx = 60f * stepMs / 1000f // ~60 px/s marquee
                     var moved = 0f
@@ -5930,11 +8983,11 @@ class MainActivity : Activity() {
         landscapeCalShown = shown
         if (shown) {
             // Halo/rim share the disc center (160,115).
-            setLandscapeLp(standbyAvatarHalo, 37, -8, 246, 246)
+            setLandscapeLp(standbyAvatarHalo, 37, 0, 246, 246)
             standbyAvatarHalo.background = roundedBg(0x17FFFFFF, 123f)
-            setLandscapeLp(standbyAvatarRim, 41, -4, 238, 238)
+            setLandscapeLp(standbyAvatarRim, 41, 4, 238, 238)
             standbyAvatarRim.background = roundedBg(0x75FFFFFF, 119f)
-            setLandscapeLp(standbyPrimaryCard, 45, 0, 230, 230)
+            setLandscapeLp(standbyPrimaryCard, 45, 8, 230, 230)
             standbyPrimaryCard.background = roundedBg(Color.WHITE, 115f)
             standbyPrimaryCard.outlineProvider = roundedOutline(115f)
             setLandscapeLp(standbyAvatarImage, 10, 20, 211, 211)
@@ -5944,13 +8997,13 @@ class MainActivity : Activity() {
             // Plate spans group y=206..236, 8px above the
             // calendar card top (group y=244).
             destPlateCenterX = 160
-            destPlateBottomY = 221
+            destPlateBottomY = 229
         } else {
-            setLandscapeLp(standbyAvatarHalo, 2, -4, 316, 316)
+            setLandscapeLp(standbyAvatarHalo, 2, 0, 316, 316)
             standbyAvatarHalo.background = roundedBg(0x17FFFFFF, 158f)
-            setLandscapeLp(standbyAvatarRim, 4, -2, 312, 312)
+            setLandscapeLp(standbyAvatarRim, 4, 2, 312, 312)
             standbyAvatarRim.background = roundedBg(0x75FFFFFF, 156f)
-            setLandscapeLp(standbyPrimaryCard, 6, 0, 308, 308)
+            setLandscapeLp(standbyPrimaryCard, 6, 4, 308, 308)
             standbyPrimaryCard.background = roundedBg(Color.WHITE, 154f)
             standbyPrimaryCard.outlineProvider = roundedOutline(154f)
             setLandscapeLp(standbyAvatarImage, 13, 28, 282, 282)
@@ -5959,17 +9012,35 @@ class MainActivity : Activity() {
             standbyPrimaryTitle.setPadding(54, 0, 54, 0)
             // Plate spans group y=284..314.
             destPlateCenterX = 160
-            destPlateBottomY = 299
+            destPlateBottomY = 303
         }
         layoutDestPlate()
-        val cardH = if (landscapeCalBand) 66 else 94
-        setLandscapeLp(landscapeCalCard, 0, 244, 300, cardH)
+        // layout47: the avatar widget's frame hugs the disc +
+        // plate (shown: plate bottom 236, frame 244; hidden:
+        // plate bottom 314, frame 320) instead of always
+        // covering the calendar card's area below it, so the
+        // edit-mode outline and hit area match the avatar
+        // itself. Only the height changes -- the base position
+        // stays put, so a saved offset never drifts.
+        val portraitLp =
+            standbyPortrait.layoutParams as? FrameLayout.LayoutParams
+        if (portraitLp != null) {
+            val frameH = if (shown) 252 else 324
+            if (portraitLp.height != frameH) {
+                portraitLp.height = frameH
+                standbyPortrait.layoutParams = portraitLp
+            }
+        }
+        val cardH = if (landscapeCalBand) 66 else 40 + 27 * calRows()
+        // Panel coordinates (layout47): the card is its own
+        // widget now; (640,268) is its designed spot.
+        setLandscapeLp(landscapeCalCard, 640, 268, 300, cardH)
         // Viewport height is an exact multiple of the 27px row
         // (54 = two rows, 27 = one row while the info band is
         // up), so a row-snapped scroll position never leaves a
         // half row at the bottom edge (layout15; cardH - 38
         // gave 56, showing a 2px sliver of the next row).
-        val viewH = if (landscapeCalBand) 27 else 54
+        val viewH = if (landscapeCalBand) 27 else 27 * calRows()
         val vpLp = landscapeCalViewport.layoutParams as FrameLayout.LayoutParams
         if (vpLp.height != viewH) {
             vpLp.height = viewH
@@ -5983,6 +9054,10 @@ class MainActivity : Activity() {
         }
         setPortraitBandOffset(landscapeCalBand)
         setWeeklyBandOffset(landscapeCalBand)
+        // layout47: base geometry just changed (avatar frame
+        // height, card height); keep user-moved widgets
+        // on-canvas. Offsets ride along unchanged otherwise.
+        clampLandscapeWidgetOffsets()
     }
 
     // Event text matches the weekly forecast's date labels (15px),
@@ -6281,6 +9356,7 @@ class MainActivity : Activity() {
             lastRenderedTranscript = transcript
             captionTextView.text = transcript
             if (!userScrolledUp) scrollCaptionToBottom()
+            else captionScrollView.post { updateJumpLatestVisibility() }
         }
         bargeInBtn.visibility = if (st.callPhase == CallPhase.SPEAKING) View.VISIBLE else View.GONE
     }
@@ -6289,7 +9365,10 @@ class MainActivity : Activity() {
         val step = st.effectiveSetupStep
         setupCloseBtn.visibility = if (st.hasSdkToken && st.isPaired) View.VISIBLE else View.GONE
 
-        setupPrimaryBtn.background = roundedBg(if (step == 2 && st.pairingWindowOpen) 0xFFF59E0B.toInt() else mint, 30f)
+        setupPrimaryBtn.background = roundedBg(
+            if (step == 2 && st.pairingWindowOpen) 0xFFF59E0B.toInt() else mint,
+            if (portraitMode) resources.displayMetrics.widthPixels / 1080f * 58f else 30f,
+        )
         when (step) {
             1 -> {
                 setupStepHeader.text = L10n.t("SDKトークン", "SDK token")
@@ -6297,7 +9376,7 @@ class MainActivity : Activity() {
                 setupStatus.text = if (st.hasSdkToken) {
                     L10n.t("登録済み: ${st.sdkTokenMasked}\n(${st.sdkTokenFingerprint})", "Registered: ${st.sdkTokenMasked}\n(${st.sdkTokenFingerprint})")
                 } else {
-                    L10n.t("gadgets.muse.ai の Settings > SDK tokens で発行した 48文字のトークン（mgst_...）を登録してください。", "Register the 48-character token (mgst_...) issued under Settings > SDK tokens at gadgets.muse.ai.")
+                    L10n.t("トークンは、この端末があなたのMuseとつながるための合言葉です。", "A token is the secret key that connects this device to your Muse.")
                 }
                 if (st.hasSdkToken) {
                     setupPrimaryBtn.text = L10n.t("次へ：ペアリング ▶", "Next: pairing ▶")
@@ -6311,8 +9390,19 @@ class MainActivity : Activity() {
                     setupSecondaryBtn.visibility = View.GONE
                 }
 
-                setupHelpTitle.text = L10n.t("PCから登録する場合", "Registering from a PC")
-                setupHelp.text = L10n.t("USBで接続し、リポジトリ直下で次のコマンドを実行します。\npwsh scripts/set-sdk-token.ps1 mgst_...", "Connect via USB and run this from the repository root:\npwsh scripts/set-sdk-token.ps1 mgst_...")
+                setupHelpTitle.text = L10n.t("かんたん手順", "Easy steps")
+                setupHelp.text = L10n.t(
+                    "1. スマホやPCで gadgets.muse.ai/settings/sdk-tokens を開く\n" +
+                        "2. トークン（mgst_…で始まる文字）を発行してコピーする\n" +
+                        "3. 下のボタンから、この画面に貼り付ける\n" +
+                        "※トークンはパスワードと同じです。人に見せたり、SNSやチャットに貼ったりしないでね。\n" +
+                        "分からなくなったら、自分のMuseに聞いてね。",
+                    "1. On your phone or PC, open gadgets.muse.ai/settings/sdk-tokens\n" +
+                        "2. Issue a token (text starting with mgst_…) and copy it\n" +
+                        "3. Tap the button below and paste it on this screen\n" +
+                        "Note: A token is like a password. Don't show it to anyone or post it on social media or in chats.\n" +
+                        "If you get stuck, just ask your own Muse.",
+                )
             }
             2 -> {
                 setupStepHeader.text = L10n.t("Bluetooth ペアリング", "Bluetooth pairing")
@@ -6337,8 +9427,20 @@ class MainActivity : Activity() {
                 }
 
                 setupHelpTitle.text = L10n.t("スマホの Muse アプリで接続", "Connect from the Muse app")
-                setupHelp.text = L10n.t("Settings → Devices → Developer mode で「Allow community devices」を有効にします。\n", "Enable \"Allow community devices\" under Settings → Devices → Developer mode.\n") +
-                    L10n.t("「Add Device」から上のデバイスを選び、表示されたWi-Fiに接続してください。", "Pick the device above under \"Add Device\" and join the Wi-Fi it shows.")
+                setupHelp.text = L10n.t(
+                    "1. 下の「受付を開始」を押す\n" +
+                        "2. スマホのMuseアプリで 設定 → デバイス を開く\n" +
+                        "3. 一番下までスクロールして「コミュニティデバイスを許可」をONにする\n" +
+                        "4. 右上の「＋」を押して、上の名前のデバイスを選ぶ\n" +
+                        "5. 表示されたWi-Fiに接続する\n" +
+                        "分からなくなったら、自分のMuseに聞いてね。",
+                    "1. Tap \"Start listening\" below\n" +
+                        "2. In the Muse app, open Settings → Devices\n" +
+                        "3. Scroll to the bottom and turn on \"Allow community devices\"\n" +
+                        "4. Tap + at the top right and pick the device named above\n" +
+                        "5. Join the Wi-Fi it shows you\n" +
+                        "If you get stuck, just ask your own Muse.",
+                )
             }
             else -> {
                 setupStepHeader.text = L10n.t("接続完了", "Connected")
@@ -6351,7 +9453,8 @@ class MainActivity : Activity() {
 
                 setupHelpTitle.text = L10n.t("使い方", "How to use")
                 setupHelp.text = L10n.t("・「Hey Muse」と話しかけるか、待機画面の「タップして話す」を押すとリアルタイム音声対話が始まります。\n", "- Say \"Hey Muse\" or tap \"Tap to talk\" on the standby screen to start a realtime voice chat.\n") +
-                    L10n.t("・「さようなら」と言うか右下の「終了」を押すと待機時計に戻ります。", "- Say goodbye or tap \"End\" at the bottom right to return to the standby clock.")
+                    L10n.t("・「さようなら」と言うか右下の「終了」を押すと待機時計に戻ります。\n", "- Say goodbye or tap \"End\" at the bottom right to return to the standby clock.\n") +
+                    L10n.t("分からなくなったら、自分のMuseに聞いてね。", "If you get stuck, just ask your own Muse.")
             }
         }
     }
@@ -6418,6 +9521,10 @@ class MainActivity : Activity() {
             silenceTimeoutValue.text =
                 if (st.silenceTimeoutSec == 0) L10n.t("切らない", "Never") else if (L10n.english) "${st.silenceTimeoutSec}s" else "${st.silenceTimeoutSec}秒"
         }
+        if (!micThresholdSlider.isPressed) {
+            micThresholdSlider.progress = st.micVoiceThreshold / 10
+            micThresholdValue.text = "${st.micVoiceThreshold}"
+        }
         if (!frameLeadSlider.isPressed) {
             frameLeadSlider.progress = st.countdownFrameLeadSec
             frameLeadValue.text =
@@ -6438,8 +9545,18 @@ class MainActivity : Activity() {
             button.setTextColor(ink)
         }
         if (kioskSwitch.isChecked != st.kioskEnabled) kioskSwitch.isChecked = st.kioskEnabled
+        if (::echoGuardSwitch.isInitialized &&
+            echoGuardSwitch.isChecked != st.echoGuardEnabled
+        ) {
+            echoGuardSwitch.isChecked = st.echoGuardEnabled
+        }
         detectionLogStatus.text = detectionLogSizeText(EchoMuseRuntime.detectionLogSizeBytes())
         if (boardSwitch.isChecked != st.boardEnabled) boardSwitch.isChecked = st.boardEnabled
+        if (::menuAutoHideSwitch.isInitialized &&
+            menuAutoHideSwitch.isChecked != menuAutoHideEnabled()
+        ) {
+            menuAutoHideSwitch.isChecked = menuAutoHideEnabled()
+        }
         val region = st.boardRegion
         regionPrefButton.text = region?.prefName ?: L10n.t("未選択", "Not selected")
         regionAreaButton.text = region?.areaName ?: "—"

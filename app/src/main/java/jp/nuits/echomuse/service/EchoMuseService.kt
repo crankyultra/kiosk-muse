@@ -220,6 +220,17 @@ data class EchoMuseUiState(
     val sessionLimitSec: Int = 300,
     /** Silence auto-hangup seconds (settings slider); 0 = never. */
     val silenceTimeoutSec: Int = 15,
+    /** layout52: mic RMS level counted as voice for the
+     *  silence clock (settings slider). Lower = more
+     *  sensitive; raise it when room noise (aircon) keeps
+     *  resetting the silence timer. */
+    val micVoiceThreshold: Int = 400,
+    /** layout80: echo guard (settings toggle, default off).
+     *  While on, uplink PCM is silenced while Muse is
+     *  speaking (and ~600ms after) so a tablet whose speaker
+     *  feeds its own mic does not loop. Trade-off: the user
+     *  cannot barge in while Muse talks. Persisted. */
+    val echoGuardEnabled: Boolean = false,
     /** Countdown frame lead: show the frame from this many
      *  seconds before the silence hangup; 0 = never show it. */
     val countdownFrameLeadSec: Int = 5,
@@ -567,10 +578,26 @@ object EchoMuseRuntime {
      *  busy (Muse speaking/thinking) moment, elapsedRealtime. */
     @Volatile
     private var lastCallVoiceMs: Long = 0L
+    /** layout80: last mic-loop frame where Muse was speaking
+     *  (elapsedRealtime); the echo guard keeps silencing the
+     *  uplink for ~600ms past this so the speaker tail does
+     *  not leak back in. */
+    @Volatile private var lastSpeakingMs: Long = 0L
     /** Consecutive voice-level mic frames (40ms each); silence
      *  resets only on sustained voice, not a single click. */
     @Volatile
     private var callVoiceFrameStreak: Int = 0
+    /** Last moment the call phase was not LISTENING
+     *  (elapsedRealtime). Mic-RMS silence resets are ignored
+     *  outside LISTENING and for a short guard after it
+     *  resumes, so Muse's own speaker echo (and its tail)
+     *  cannot keep the silence clock at zero on devices
+     *  where speaker and mic are close (layout51). */
+    @Volatile
+    private var lastNonListeningMs: Long = 0L
+    /** Throttle for the mic-RMS silence-reset diag line. */
+    @Volatile
+    private var lastRmsResetDiagMs: Long = 0L
     @Volatile
     private var lastCallBusyMs: Long = 0L
     /** When the server reported the user started speaking
@@ -758,6 +785,10 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
     private const val KEY_SLIDESHOW_INTERVAL_SEC = "slideshow_interval_sec"
     private const val KEY_CAPTION_SCALE_PERCENT = "caption_scale_percent"
     private const val KEY_SILENCE_TIMEOUT_SEC = "silence_timeout_sec"
+    private const val KEY_MIC_VOICE_THRESHOLD = "mic_voice_threshold"
+    private const val KEY_ECHO_GUARD_ENABLED = "echo_guard_enabled"
+    const val MIC_VOICE_THRESHOLD_MIN = 50
+    const val MIC_VOICE_THRESHOLD_MAX = 2000
     private const val KEY_COUNTDOWN_FRAME_LEAD_SEC = "countdown_frame_lead_sec"
     private const val KEY_COUNTDOWN_FRAME_WIDTH_DP = "countdown_frame_width_dp"
     private const val KEY_COUNTDOWN_FRAME_COLOR = "countdown_frame_color"
@@ -825,6 +856,8 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
         val silenceTimeout = p.getInt(KEY_SILENCE_TIMEOUT_SEC, 15).let {
             if (it == 0) 0 else it.coerceIn(SILENCE_TIMEOUT_MIN_SEC, SILENCE_TIMEOUT_MAX_SEC)
         }
+        val micThreshold = p.getInt(KEY_MIC_VOICE_THRESHOLD, 400)
+            .coerceIn(MIC_VOICE_THRESHOLD_MIN, MIC_VOICE_THRESHOLD_MAX)
         val frameLead = p.getInt(KEY_COUNTDOWN_FRAME_LEAD_SEC, 5)
             .coerceIn(0, COUNTDOWN_FRAME_LEAD_MAX_SEC)
         val frameWidth = p.getInt(KEY_COUNTDOWN_FRAME_WIDTH_DP, 9)
@@ -844,6 +877,7 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
         val board = p.getBoolean(KEY_BOARD_ENABLED, true)
         val camera = p.getBoolean(KEY_CAMERA_ENABLED, false)
         val photoReplySpeech = p.getBoolean(KEY_PHOTO_REPLY_SPEECH_ENABLED, true)
+        val echoGuard = p.getBoolean(KEY_ECHO_GUARD_ENABLED, false)
         val englishUi = p.getBoolean(KEY_ENGLISH_UI, false)
         L10n.english = englishUi
         val photoQuality = PhotoQuality.parse(
@@ -921,7 +955,7 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
             CalendarFetchStatus.NOT_CONFIGURED
         }
         _state.update {
-            it.copy(sessionLimitSec = limit, silenceTimeoutSec = silenceTimeout, countdownFrameLeadSec = frameLead, countdownFrameWidthDp = frameWidth, countdownFrameColor = frameColor, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog, boardEnabled = board, nightScheduleEnabled = nightSchedule, nightStartMin = nightStart, nightEndMin = nightEnd, cameraEnabled = camera, photoReplySpeechEnabled = photoReplySpeech, englishUi = englishUi, photoQuality = photoQuality, burstPhotoQuality = burstPhotoQuality,
+            it.copy(sessionLimitSec = limit, silenceTimeoutSec = silenceTimeout, micVoiceThreshold = micThreshold, countdownFrameLeadSec = frameLead, countdownFrameWidthDp = frameWidth, countdownFrameColor = frameColor, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog, boardEnabled = board, nightScheduleEnabled = nightSchedule, nightStartMin = nightStart, nightEndMin = nightEnd, cameraEnabled = camera, photoReplySpeechEnabled = photoReplySpeech, echoGuardEnabled = echoGuard, englishUi = englishUi, photoQuality = photoQuality, burstPhotoQuality = burstPhotoQuality,
                 remotePhotoQuality = remotePhotoQuality, remoteBurstCount = remoteBurstCount,
                 remoteBurstIntervalTenths = remoteBurstInterval, burstCount = burstCount,
                 burstIntervalTenths = burstInterval, securityStartDelayMin = securityDelay,
@@ -2191,6 +2225,21 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
         if (_state.value.silenceTimeoutSec == clamped) return
         _state.update { it.copy(silenceTimeoutSec = clamped) }
         prefs()?.edit()?.putInt(KEY_SILENCE_TIMEOUT_SEC, clamped)?.apply()
+    }
+
+    fun setMicVoiceThreshold(value: Int) {
+        val clamped = value.coerceIn(MIC_VOICE_THRESHOLD_MIN, MIC_VOICE_THRESHOLD_MAX)
+        if (_state.value.micVoiceThreshold == clamped) return
+        _state.update { it.copy(micVoiceThreshold = clamped) }
+        prefs()?.edit()?.putInt(KEY_MIC_VOICE_THRESHOLD, clamped)?.apply()
+    }
+
+    /** layout80: echo guard toggle (settings, その他). */
+    fun setEchoGuardEnabled(enabled: Boolean) {
+        if (_state.value.echoGuardEnabled == enabled) return
+        _state.update { it.copy(echoGuardEnabled = enabled) }
+        prefs()?.edit()?.putBoolean(KEY_ECHO_GUARD_ENABLED, enabled)?.apply()
+        diagLog("Diag: echoGuardEnabled -> " + enabled)
     }
 
     fun toggleSoftwareMicMuted() {
@@ -4876,6 +4925,17 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                 // onCountdown(0) as an artifact, but the 10s
                 // hold cap in the watchdog bounds that.
                 val lastPrimeMs = java.util.concurrent.atomic.AtomicLong(0L)
+                // layout50: a busy-tick artifact can publish
+                // onCountdown(0) right after every re-park
+                // (prime), and accepting each one refreshed
+                // the 10s speech hold forever -- the silence
+                // countdown never appeared on either device.
+                // Accept at most one speech-start hold per
+                // LISTENING stretch; re-arm when the phase
+                // leaves LISTENING (a real turn happened).
+                val speechHoldArmed =
+                    java.util.concurrent.atomic.AtomicBoolean(true)
+                var busySinceMs = 0L
                 val silenceTimer = CallSilenceTimer { seconds ->
                     if (seconds == 0 && isCallGenActive(callGen) &&
                         _state.value.callPhase == CallPhase.LISTENING
@@ -4898,6 +4958,11 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                         // artifact instead only holds the
                         // countdown for the capped 10s below and
                         // resumes from holdUntil, the safe side.
+                        if (!speechHoldArmed.compareAndSet(true, false)) {
+                            diagLog("Diag: Silence speech-start ignored (hold already used this listening stretch)")
+                            return@CallSilenceTimer
+                        }
+                        diagLog("Diag: Silence speech-start accepted, countdown held")
                         lastCallVoiceMs = nowMs
                         userSpeechStartedMs = nowMs
                         _state.update { st ->
@@ -4937,7 +5002,16 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                         if (phase != CallPhase.LISTENING) {
                             lastCallBusyMs = nowMs
                             userSpeechStartedMs = 0L
+                            // layout51: re-arm only after a
+                            // sustained busy stretch; a phase
+                            // flicker must not re-arm the hold
+                            // and loop the countdown reset.
+                            if (busySinceMs == 0L) busySinceMs = nowMs
+                            if (nowMs - busySinceMs >= 1_000L) {
+                                speechHoldArmed.set(true)
+                            }
                         } else {
+                            busySinceMs = 0L
                             if (prevPhase != CallPhase.LISTENING) {
                                 // Re-arm speech-started detection
                                 // right away; busy ticks will
@@ -6990,9 +7064,9 @@ Android smartphone running Kiosk Muse as a standby voice terminal.
             ) { params -> guarded("speech.say") { speechSayCommand(params) } },
             Command(
                 name = "display.card",
-                description = "Show or clear a short text note on the Echo Show 5 ambient standby display.",
+                description = "Sticky notes on the standby display: text appends one note (max 20), empty clears all, -text removes matching notes, -2 removes the 2nd note.",
                 required = mapOf(
-                    "text" to Parameter(JsonType.STRING, "Note text to pin on screen, or empty string to clear."),
+                    "text" to Parameter(JsonType.STRING, "Note to add, empty to clear all, -text or -number to remove one."),
                 ),
             ) { params -> invokeGuarded("display.card", params) },
         )
@@ -7024,6 +7098,8 @@ Android smartphone running Kiosk Muse as a standby voice terminal.
                 val text = sanitizeDisplayText(params.optString("text", "")).trim().take(200)
                 onBeforeStateUpdateForTest?.invoke()
                 var accepted = true
+                var resultNotice = ""
+                var resultCount = 0
                 _state.update { prev ->
                     val ownerValid = ownerKey == null ||
                         ((st == null || st.matchesPairing(ownerKey)) &&
@@ -7032,13 +7108,45 @@ Android smartphone running Kiosk Muse as a standby voice terminal.
                         accepted = false
                         prev
                     } else {
-                        prev.copy(pinnedNotice = text)
+                        // layout83: multiple sticky notes, one per
+                        // line with a bullet. Empty text clears
+                        // all; "-text" removes matching entries,
+                        // "-2" removes the 2nd; anything else is
+                        // appended (max 20, oldest dropped).
+                        val items = prev.pinnedNotice.lines()
+                            .map { it.removePrefix("・").trim() }
+                            .filter { it.isNotEmpty() }
+                            .toMutableList()
+                        when {
+                            text.isEmpty() -> items.clear()
+                            text.startsWith("-") -> {
+                                val key = text.drop(1).trim()
+                                val idx = key.toIntOrNull()
+                                if (idx != null) {
+                                    if (idx in 1..items.size) {
+                                        items.removeAt(idx - 1)
+                                    }
+                                } else if (key.isNotEmpty()) {
+                                    items.removeAll { it.contains(key) }
+                                }
+                            }
+                            else -> {
+                                items.add(text.removePrefix("・").trim())
+                                while (items.size > 20) items.removeAt(0)
+                            }
+                        }
+                        resultNotice =
+                            items.joinToString("\n") { "・$it" }
+                        resultCount = items.size
+                        prev.copy(pinnedNotice = resultNotice)
                     }
                 }
                 if (!accepted) {
                     throw CommandFailure("unpaired", "unpaired")
                 } else {
-                    JSONObject().put("pinned", text)
+                    JSONObject()
+                        .put("pinned", resultNotice)
+                        .put("count", resultCount)
                 }
             }
             else -> throw CommandFailure("unsupported", "unknown command: $name")
@@ -7147,9 +7255,17 @@ Android smartphone running Kiosk Muse as a standby voice terminal.
                             // burst resetting the deadline made
                             // the countdown frame visibly grow
                             // back mid-sweep, which looked buggy.
-                            if (isCallActive && rms >= 120.0) {
+                            // layout51: 120 RMS was crossed by
+                            // room noise / speaker echo on the
+                            // tablet and phone, refreshing the
+                            // silence clock forever. Speech-start
+                            // detection is primary; RMS is only
+                            // a loud-voice backup now.
+                            if (isCallActive && rms >= _state.value.micVoiceThreshold.toDouble() &&
+                                _state.value.callPhase == CallPhase.LISTENING
+                            ) {
                                 callVoiceFrameStreak++
-                                if (callVoiceFrameStreak >= 3) {
+                                if (callVoiceFrameStreak >= 5) {
                                     lastCallVoiceMs = nowElapsed
                                 }
                             } else {
@@ -7161,8 +7277,21 @@ Android smartphone running Kiosk Muse as a standby voice terminal.
                         val callActive = isCallActive
                         if (callActive) {
                             val rawBytes = AndroidMic24kCapture.shortsToLittleEndianBytes(frameShorts, readTotal)
+                            // layout80: echo guard. Track the
+                            // last speaking frame, then silence
+                            // the uplink while Muse talks and
+                            // for ~600ms after, so speaker echo
+                            // picked up by the mic is not sent
+                            // back as user speech (tablet loop).
+                            val stNow = _state.value
+                            if (stNow.callPhase == CallPhase.SPEAKING) {
+                                lastSpeakingMs = nowElapsed
+                            }
+                            val echoGuarded = stNow.echoGuardEnabled &&
+                                (stNow.callPhase == CallPhase.SPEAKING ||
+                                    nowElapsed - lastSpeakingMs < 600L)
                             // Software mute: replace the uplink PCM with silence.
-                            val pcmBytes = if (_state.value.softwareMicMuted) ByteArray(rawBytes.size) else rawBytes
+                            val pcmBytes = if (stNow.softwareMicMuted || echoGuarded) ByteArray(rawBytes.size) else rawBytes
                             preRollBuffer.pushFrame(pcmBytes, nowElapsed)
                         }
 
@@ -7184,7 +7313,6 @@ Android smartphone running Kiosk Muse as a standby voice terminal.
                             !curState.wakeAdminSuspended &&
                             fgGateOk &&
                             !curState.softwareMicMuted &&
-                            curState.isPaired &&
                             curState.effectiveStage == ScreenStage.STANDBY &&
                             !hwMuted
 
