@@ -45,20 +45,15 @@
 - 音声で進捗報告を返す場合は、その依頼を最初に受けたデバイスへ返してください（複数端末を使っている場合に、依頼を受けた端末とは別の端末へ報告が流れないようにするため）。
 ```
 
-### SDK v0.1.0 での経路差（重要）とアプリ側の振り分け
+### 通話経路（音声のみ）
 
-- **映像通話**（`jp.nuits.muse.rtc.RealtimeVideoCall`）には `threadId`
-  引数があり、join リクエスト等に `thread_id` として渡される。
-  → 宛先指定が効く。
-- **音声通話**（`jp.nuits.muse.protocol.RealtimeVoiceCall`）には
-  v0.1.0 時点で `threadId` 引数が **無い**。プロトコル自体は
-  `thread_id` を受理する（DEVICE.md の `hatch.voice.call.start`
-  レコード項目）が、Android SDK の音声経路はそれを送らない。
-- このためアプリは経路を自動で振り分ける：**宛先を設定した通話は、
-  設定にかかわらず常に映像経路**で発信する。設定画面の音声／映像
-  切り替えは「メイン宛ての経路」であり、宛先が未設定の通話にだけ
-  効く。利用者はモードを意識しなくてよく、案内時にモード確認は
-  不要。
+- layout92以降、通話は音声経路のみ。映像経路（設定の「通話の経路」、
+  声での切替、映像通話コード）は削除した。メイン宛てでも宛先宛てでも
+  字幕が出る。
+- SDK v0.1.0 の音声通話（`jp.nuits.muse.protocol.RealtimeVoiceCall`）には
+  `threadId` 引数が無いため、layout90以降アプリはローカル複製の音声通話を
+  使い、開始レコード `hatch.voice.call.start` へ `thread_id` を入れる。
+  プロトコル自体は `thread_id` を受理する（DEVICE.md の同レコード項目）。
 - テキスト側には `LinkSession.sendChat(sessionId)` /
   `openSideChat(sessionId)` / `chat(message, sessionId)` がある
   （v0.1.0 の Chat.kt）。音声通話の宛先指定とは別物。
@@ -106,9 +101,8 @@ http://<端末のLAN IP>:18080/?dest_id=<チャットID>&dest_label=<URLエン�
 
 ## 4. 利用者への案内の順序
 
-1. **モード確認は不要**：宛先を設定した通話は自動で映像経路になる
-   （1. の振り分け）。設定画面の音声／映像はメイン宛ての経路設定
-   であり、宛先の効き方には影響しない。
+1. **モード確認は不要**：通話は音声経路のみで、宛先を設定しても
+   経路は変わらず字幕が出る。
 2. **宛先を決める**：既存のサイドチャットを使うか、新規受付チャットを
    作るか。既存なら名前を正確に聞く。
 3. **端末で Web 設定ページを開いてもらう**：設定 → カレンダー行の
@@ -144,12 +138,9 @@ http://<端末のLAN IP>:18080/?dest_id=<チャットID>&dest_label=<URLエン�
 muse-gadget-android の新しい正式リリースへ移行するときは、次を
 実コードで再確認してから宛先機能の前提を更新すること。
 
-- [ ] `RealtimeVideoCall` に `threadId` 引数があり、join / end /
-      RTC セッションパラメータへ `thread_id` が入ること
 - [ ] `RealtimeVoiceCall`（音声経路）の start レコードに
       `thread_id` を渡す手段が追加されていないか
-      （追加されていれば、宛先設定時も音声経路が選べるようになる。
-      現行アプリは宛先あり＝常に映像経路に振り分けている）
+      （追加されていれば、ローカル複製をやめて SDK 版へ戻せる）
 - [ ] `LinkSession` の chat 系 API（`sendChat` / `openSideChat` /
       `chat` の sessionId 引数）の有無と形
 - [ ] muse-gadget-sdk の `protocols/DEVICE.md` にある `thread_id`

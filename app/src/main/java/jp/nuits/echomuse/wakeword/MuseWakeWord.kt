@@ -81,7 +81,7 @@ class WakeWordDetector(
 }
 
 /**
- * Queues live 24 kHz mono PCM16LE frames for an active voice/video call while keeping
+ * Queues live 24 kHz mono PCM16LE frames for an active voice call while keeping
  * pre-wake audio ("Hey Muse" itself) and wake-chime bleed out of the transmitted stream.
  */
 class PreRollFrameBuffer(

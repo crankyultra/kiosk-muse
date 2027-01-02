@@ -28,8 +28,8 @@ class DetectionLogDataTest {
             DetectionLogPolicy.wakeLine(t0, 0.8123f, "標準"),
         )
         assertEquals(
-            "2026-12-23 16:43:44 CALL_START source=wake path=video sensitivity=高",
-            DetectionLogPolicy.callStartLine(t0, "wake", "video", "高"),
+            "2026-12-23 16:43:44 CALL_START source=wake path=audio sensitivity=高",
+            DetectionLogPolicy.callStartLine(t0, "wake", "audio", "高"),
         )
         assertEquals(
             "2026-12-23 16:43:44 CALL_END reason=user_hangup durationSec=12",

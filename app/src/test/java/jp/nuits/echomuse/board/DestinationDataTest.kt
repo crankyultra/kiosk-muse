@@ -121,18 +121,6 @@ class DestinationDataTest {
     }
 
     @Test
-    fun useVideoCallTruthTable() {
-        // No destination (the main chat): the 音声/映像 setting
-        // — now the main-chat path preference — decides.
-        assertFalse(DestinationPolicy.useVideoCall(destinationSelected = false, videoSettingEnabled = false))
-        assertTrue(DestinationPolicy.useVideoCall(destinationSelected = false, videoSettingEnabled = true))
-        // Destination selected: always the video path, the only
-        // one that can carry the destination in SDK v0.1.0.
-        assertTrue(DestinationPolicy.useVideoCall(destinationSelected = true, videoSettingEnabled = false))
-        assertTrue(DestinationPolicy.useVideoCall(destinationSelected = true, videoSettingEnabled = true))
-    }
-
-    @Test
     fun generatedEntryRoundTripsAsSelection() {
         // The create-new path (settings dialog / web page) stores
         // a generated ID with a cleaned label and selects the new

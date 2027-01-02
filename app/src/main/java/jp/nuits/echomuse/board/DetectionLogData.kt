@@ -15,7 +15,7 @@ import java.util.Locale
  *
  *   2026-12-23 17:05:00 SERVICE_START sensitivity=標準
  *   2026-12-23 16:43:44 WAKE score=0.812 sensitivity=標準
- *   2026-12-23 16:43:44 CALL_START source=wake path=video sensitivity=標準
+ *   2026-12-23 16:43:44 CALL_START source=wake path=audio sensitivity=標準
  *   2026-12-23 16:43:56 CALL_END reason=user_hangup durationSec=12
  *   2026-12-23 16:50:03 CALL_END reason=auto_false_accept durationSec=6 maxRms=812
  *

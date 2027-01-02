@@ -102,18 +102,6 @@ object DestinationPolicy {
     fun displayLabel(selected: ChatDestination?): String =
         selected?.label ?: mainLabel()
 
-    /**
-     * Which transport a call takes. In SDK v0.1.0 only the
-     * video call can carry the destination (thread_id) — the
-     * audio call has no parameter for it — so a call with a
-     * destination selected always takes the video path,
-     * whatever the 音声/映像 setting says. With no destination
-     * (the main chat) the setting decides, which is why that
-     * setting now reads as the main-chat path preference.
-     */
-    fun useVideoCall(destinationSelected: Boolean, videoSettingEnabled: Boolean): Boolean =
-        destinationSelected || videoSettingEnabled
-
     /** A fresh ID for a brand-new reception chat. */
     fun newId(): String = UUID.randomUUID().toString()
 

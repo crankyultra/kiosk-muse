@@ -896,7 +896,6 @@ class MainActivity : Activity() {
     }
 
     private lateinit var callHeaderText: TextView
-    private lateinit var callLiveVideoView: TextureView
     private lateinit var callAvatarImage: ImageView
     private lateinit var stageVisualizer: StageVisualizerView
     private lateinit var captionScrollView: ScrollView
@@ -905,7 +904,7 @@ class MainActivity : Activity() {
     private lateinit var bargeInBtn: TextView
     private lateinit var callName: TextView
 
-    // Avatar & live H.264 media state
+    // Avatar clip media state
     private var loadedStillKey: String? = null
     private var loadedStillBitmap: Bitmap? = null
     private lateinit var callAvatarVideo: TextureView
@@ -915,9 +914,6 @@ class MainActivity : Activity() {
     private var playingAssets: AvatarAssets? = null
     private var resumed = false
     private var screenWakeLock: PowerManager.WakeLock? = null
-    private var callLiveSurface: Surface? = null
-    private var lastLiveVideoW: Int = 0
-    private var lastLiveVideoH: Int = 0
 
     // Setup views
     private lateinit var setupStepHeader: TextView
@@ -1255,6 +1251,13 @@ class MainActivity : Activity() {
      *  both orientations. Only a disabled board hides it. */
     private fun renderAnniversaries(st: EchoMuseUiState) {
         if (!::annivBlock.isInitialized) return
+        // layout87: the show/hide pref wins over the render;
+        // this used to set VISIBLE unconditionally, so turning
+        // 今日は何の日 off never stuck.
+        if (!showWidget("anniv")) {
+            annivBlock.visibility = View.GONE
+            return
+        }
         val snap = st.anniversaries
         val items = if (snap.dateIso == LocalDate.now().toString()) snap.items else emptyList()
         if (items.isEmpty() && !st.boardEnabled) {
@@ -1355,7 +1358,6 @@ class MainActivity : Activity() {
     private var slideLoadedVersion: Int = -1
     private val slideRandom = java.util.Random()
     private lateinit var wakeSwitch: android.widget.Switch
-    private lateinit var modeButtons: List<TextView>
     private lateinit var languageButtons: List<TextView>
     private var lastEnglishUi: Boolean? = null
     private lateinit var sensitivityCaption: TextView
@@ -1375,6 +1377,7 @@ class MainActivity : Activity() {
     private lateinit var frameColorButtons: Map<Int, TextView>
     private lateinit var kioskSwitch: android.widget.Switch
     private lateinit var echoGuardSwitch: android.widget.Switch
+    private lateinit var echoExperimentSwitch: android.widget.Switch
     private lateinit var detectionLogStatus: TextView
     private lateinit var boardSwitch: android.widget.Switch
     private lateinit var menuAutoHideSwitch: android.widget.Switch
@@ -1824,9 +1827,6 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         releaseClip()
-        EchoMuseRuntime.attachVideoSurface(null)
-        callLiveSurface?.release()
-        callLiveSurface = null
         clockJob?.cancel()
         uiScope.cancel()
         super.onDestroy()
@@ -2687,6 +2687,10 @@ class MainActivity : Activity() {
         } else {
             if (strong) 3 else 2
         }
+        // layout87: the avatar widget frame itself now hugs
+        // the halo/disc (see applyLandscapeCalendarLayout),
+        // so a plain foreground outline fits with no side
+        // gaps and drag/clamp use the tight width too.
         view.foreground = roundedBg(
             if (strong) 0x26FFFFFF else 0x14FFFFFF, radius,
             if (isTalk) 0xFF3DD598.toInt() else 0x8C3DD598.toInt(), stroke,
@@ -2926,11 +2930,21 @@ class MainActivity : Activity() {
         if (save) saveLandscapeWidgetOffsets()
     }
 
-    private fun landscapePointIn(view: View?, x: Float, y: Float): Boolean {
+    private fun landscapePointIn(
+        view: View?,
+        x: Float,
+        y: Float,
+        canvasCoords: Boolean = false,
+    ): Boolean {
         if (view == null || view.visibility != View.VISIBLE) return false
         val lp = view.layoutParams as? FrameLayout.LayoutParams ?: return false
-        val left = lp.leftMargin + view.translationX
-        val top = lp.topMargin + view.translationY
+        // layout87: menu buttons are panel children laid out
+        // in canvas coordinates; convert their box back to
+        // the design coordinates the caller passes.
+        val left = lp.leftMargin + view.translationX -
+            if (canvasCoords) landscapeOffsetX else 0f
+        val top = lp.topMargin + view.translationY -
+            if (canvasCoords) landscapeOffsetY else 0f
         val w = if (lp.width > 0) lp.width else view.width
         val h = if (lp.height > 0) lp.height else view.height
         return x >= left && x < left + w && y >= top && y < top + h
@@ -2956,7 +2970,7 @@ class MainActivity : Activity() {
                 landscapeLastX = x
                 landscapeLastY = y
                 val onEditBar = landscapePointIn(landscapeEditBar, x, y)
-                val onMenu = menuBarViews.any { landscapePointIn(it, x, y) }
+                val onMenu = menuBarViews.any { landscapePointIn(it, x, y, canvasCoords = true) }
                 pendingLandscapeView =
                     if (onEditBar || onMenu) null else landscapeWidgetAt(x, y)
                 if (!landscapeEditMode && !onEditBar && !onMenu) {
@@ -3119,7 +3133,7 @@ class MainActivity : Activity() {
         // Views the layout listener re-anchors to the real
         // edges once the window size is known (assigned below).
         var contentRef: View? = null
-        var menuRef: List<View> = emptyList()
+        var menuRef: List<Pair<View, Int>> = emptyList()
         var editBarRef: View? = null
         var infoBandRef: View? = null
         var alertPlaceholderRef: View? = null
@@ -3158,9 +3172,24 @@ class MainActivity : Activity() {
                 // Menu buttons hug the real top-right corner,
                 // not the design area's (layout47 owner report:
                 // they sat below the top letterbox band).
-                for (btn in menuRef) {
-                    btn.translationX = landscapeOffsetX
-                    btn.translationY = -landscapeOffsetY
+                // layout87: they are panel children now (see
+                // below), positioned by margin in canvas
+                // coordinates. They used to live inside the
+                // 960x480 content and be translated out of it;
+                // the part outside the content bounds drew
+                // fine (clipChildren off) but never received
+                // touches, so on a 16:10 tablet only the
+                // bottom sliver of each button was tappable.
+                for ((btn, baseX) in menuRef) {
+                    val blp = btn.layoutParams as FrameLayout.LayoutParams
+                    val bx = baseX + (landscapeOffsetX * 2).toInt()
+                    if (blp.leftMargin != bx || blp.topMargin != 24) {
+                        blp.leftMargin = bx
+                        blp.topMargin = 24
+                        btn.layoutParams = blp
+                    }
+                    btn.translationX = 0f
+                    btn.translationY = 0f
                 }
                 // Edit bar sits just above the reserved alert
                 // strip at the real bottom edge (layout48: it
@@ -3277,31 +3306,31 @@ class MainActivity : Activity() {
         val secToggle = buildSecurityToggle(26, 27f) {
             scheduleMenuAutoHide()
         }
-        content.place(secToggle, 618, 24, 54, 54)
+        panel.place(secToggle, 618 + (landscapeOffsetX * 2).toInt(), 24, 54, 54)
         val camToggle = buildCameraToggle(26, 27f) {
             scheduleMenuAutoHide()
         }
-        content.place(camToggle, 684, 24, 54, 54)
+        panel.place(camToggle, 684 + (landscapeOffsetX * 2).toInt(), 24, 54, 54)
         val micBtn = centeredIconButton(R.drawable.ic_mic, L10n.t("マイクON", "Mic ON"), 26, 27f) {
             EchoMuseRuntime.toggleSoftwareMicMuted()
             scheduleMenuAutoHide()
         }
         micIcon = micBtn.getChildAt(0) as ImageView
         micState = micBtn
-        content.place(micState, 750, 24, 54, 54)
+        panel.place(micState, 750 + (landscapeOffsetX * 2).toInt(), 24, 54, 54)
         val nightBtn = centeredIconButton(R.drawable.ic_moon, L10n.t("夜間モード", "Night mode"), 26, 27f) {
             EchoMuseRuntime.toggleNightDim()
             scheduleMenuAutoHide()
         }
         nightIcon = nightBtn.getChildAt(0) as ImageView
         standbyNightBtn = nightBtn
-        content.place(standbyNightBtn, 816, 24, 54, 54)
+        panel.place(standbyNightBtn, 816 + (landscapeOffsetX * 2).toInt(), 24, 54, 54)
         val gear = centeredIconButton(R.drawable.ic_gear, L10n.t("設定", "Settings"), 26, 27f) {
             walk.stop()
             renderSettings(EchoMuseRuntime.state.value)
             settingsOverlay.visibility = View.VISIBLE
         }
-        content.place(gear, 882, 24, 54, 54)
+        panel.place(gear, 882 + (landscapeOffsetX * 2).toInt(), 24, 54, 54)
         val clock = FrameLayout(context).apply {
             clipChildren = false
             clockTextView = label("", 100).apply {
@@ -3462,7 +3491,7 @@ class MainActivity : Activity() {
         // to 320 when the card is hidden and re-clamps. The
         // other order would pull a bottom-placed avatar up on
         // every rebuild and the offset would drift.
-        content.place(portrait, 640, 24, 320, 244)
+        content.place(portrait, 677, 24, 246, 252)
         // The faint disc behind the avatar. It used to be the
         // portrait group's own background, which could not follow
         // when the calendar card shrinks the avatar (v9.2.1 bug:
@@ -3471,10 +3500,10 @@ class MainActivity : Activity() {
         // together with the rim/card in applyLandscapeCalendarLayout.
         val halo = View(context).apply { background = roundedBg(0x17FFFFFF, 153f) }
         standbyAvatarHalo = halo
-        portrait.place(halo, 7, 15, 306, 306)
+        portrait.place(halo, 0, 0, 246, 246)
         val rim = View(context).apply { background = roundedBg(0x75FFFFFF, 145f) }
         standbyAvatarRim = rim
-        portrait.place(rim, 15, 23, 289, 289)
+        portrait.place(rim, 4, 4, 238, 238)
         standbyPrimaryCard = object : FrameLayout(context) {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
                 // layout45: only the disc's inside starts a call.
@@ -3504,7 +3533,7 @@ class MainActivity : Activity() {
             clipChildren = true
             contentDescription = L10n.t("Muse と話す", "Talk to Muse")
         }
-        portrait.place(standbyPrimaryCard, 19, 27, 282, 282)
+        portrait.place(standbyPrimaryCard, 8, 8, 230, 230)
         standbyAvatarImage = ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
         standbyPrimaryCard.place(standbyAvatarImage, 12, 26, 258, 258)
         standbyAvatarVideo = avatarVideo()
@@ -3958,7 +3987,10 @@ class MainActivity : Activity() {
         // front of the (now larger) avatar when shown, per
         // bringToFront above.
         menuBarViews = listOf(secToggle, camToggle, micState, standbyNightBtn, gear)
-        menuRef = menuBarViews
+        menuRef = listOf(
+            secToggle to 618, camToggle to 684, micState to 750,
+            standbyNightBtn to 816, gear to 882,
+        )
         outer.setOnClickListener {
             if (menuAutoHideEnabled()) setMenuShown(!menuShown)
             else setMenuShown(true)
@@ -4814,7 +4846,7 @@ class MainActivity : Activity() {
         val enabled = st.boardEnabled && region != null
         val today = if (enabled) st.board.weekly.getOrNull(0) else null
         val tomorrow = if (enabled) st.board.weekly.getOrNull(1) else null
-        weatherCard.visibility = if (today != null) View.VISIBLE else View.GONE
+        weatherCard.visibility = if (today != null && showWidget("weather")) View.VISIBLE else View.GONE
         if (today == null || region == null) return
         val heading = if (st.board.currentTempC != null) {
             region.cityName + "　" + st.board.currentTempC + "°"
@@ -4852,19 +4884,47 @@ class MainActivity : Activity() {
         }
         if (heroCityText.text.toString() != heroText) heroCityText.text = heroText
         val today = if (enabled) board.weekly.firstOrNull() else null
-        val showWeather = enabled && (today != null || board.precipText != null)
+        // layout87: honour both prefs in portrait too. The
+        // precip panel lives inside the weather card, so the
+        // card shows when either part is on and has data;
+        // each part hides independently (weather off +
+        // precip on shows just the precip section, slid up).
+        val weatherOn = showWidget("weather")
+        val precipOn = showWidget("precip")
+        val precipShown = enabled && precipOn &&
+            !board.precipText.isNullOrEmpty()
+        val weatherShown = enabled && weatherOn &&
+            (today != null || precipShown)
+        val showWeather = weatherShown || precipShown
         weatherCard.visibility = if (showWeather) View.VISIBLE else View.GONE
         run {
             val u = resources.displayMetrics.widthPixels / 1080f
-            val precipShown = enabled && !board.precipText.isNullOrEmpty()
-            val targetH = ((if (precipShown) 430 else 248) * u).toInt()
+            val targetH = (when {
+                weatherShown && precipShown -> 430
+                precipShown -> 200
+                else -> 248
+            } * u).toInt()
             val lp = weatherCard.layoutParams
             if (lp != null && lp.height != targetH) {
                 lp.height = targetH
                 weatherCard.layoutParams = lp
             }
             (weatherCard.tag as? View)?.visibility =
-                if (precipShown) View.VISIBLE else View.GONE
+                if (weatherShown && precipShown) View.VISIBLE else View.GONE
+            val weatherParts = listOf(
+                todayHeading, todayIcon, todayCondText,
+                todayTempMaxText, todayTempMinText,
+            )
+            for (part in weatherParts) {
+                part.visibility =
+                    if (weatherShown) View.VISIBLE else View.GONE
+            }
+            if (::precipPanel.isInitialized) {
+                precipPanel.visibility =
+                    if (precipShown) View.VISIBLE else View.GONE
+                precipPanel.translationY =
+                    if (precipShown && !weatherShown) -230f * u else 0f
+            }
         }
         if (showWeather && today != null) {
             todayIcon.kind = weatherKind(today.weatherCode)
@@ -4891,6 +4951,13 @@ class MainActivity : Activity() {
      *  calendarTabDisplay) — one day at a time, today by default. */
     private fun updateCalendarCard() {
         if (!portraitMode || !::calendarCard.isInitialized) return
+        // layout87: pref off hides it and does not consume
+        // the rebuild key, so turning it back on rebuilds.
+        if (!showWidget("calendar")) {
+            calendarCard.visibility = View.GONE
+            stopPortraitCalScroll()
+            return
+        }
         val st = EchoMuseRuntime.state.value
         val zone = java.time.ZoneId.systemDefault()
         val nowLdt = LocalDateTime.now()
@@ -5228,43 +5295,20 @@ class MainActivity : Activity() {
             colors = intArrayOf(0xFFD3FFF7.toInt(), 0xFF47C9D6.toInt(), 0xFF6158C7.toInt(), 0xFFFFABAF.toInt())
         }
         val callBodyFrame = FrameLayout(this).apply {
+            // layout93: white disc behind the avatar, like the
+            // standby card. Without it the square white avatar
+            // image (382px at 19,38 inside this 420px frame)
+            // intersected the circular outline clip and the
+            // visible white area came out octagon-shaped with a
+            // flat top (seen on the tablet call screen). The
+            // disc fills the full circle; the image/video white
+            // background blends into it seamlessly.
+            background = roundedBg(Color.WHITE, 210f)
             outlineProvider = roundedOutline(210f)
             clipToOutline = true
             pivotX = 0f
             pivotY = 0f
         }
-        callLiveVideoView = TextureView(this).apply {
-            visibility = View.GONE
-            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                    callLiveSurface?.release()
-                    val surf = Surface(st)
-                    callLiveSurface = surf
-                    EchoMuseRuntime.attachVideoSurface(surf)
-                    if (lastLiveVideoW > 0 && lastLiveVideoH > 0) {
-                        applyAspectFitMatrix(callLiveVideoView, lastLiveVideoW, lastLiveVideoH)
-                    }
-                }
-
-                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                    if (lastLiveVideoW > 0 && lastLiveVideoH > 0) {
-                        applyAspectFitMatrix(callLiveVideoView, lastLiveVideoW, lastLiveVideoH)
-                    }
-                }
-
-                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                    EchoMuseRuntime.attachVideoSurface(null)
-                    callLiveSurface?.release()
-                    callLiveSurface = null
-                    return true
-                }
-
-                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-            }
-        }
-        val videoBackdrop = View(this).apply { setBackgroundColor(Color.WHITE) }
-        callBodyFrame.addView(videoBackdrop, MATCH_PARENT, MATCH_PARENT)
-        callBodyFrame.place(callLiveVideoView, 35, 35, 350, 350)
         callAvatarImage = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.WHITE)
@@ -5907,8 +5951,41 @@ class MainActivity : Activity() {
         val dm = resources.displayMetrics
         val pu = if (portraitMode) dm.widthPixels / 1080f else 1f
         fun spx(v: Int): Int = if (portraitMode) (v * pu).toInt() else v
-        val canvasW = if (portraitMode) dm.widthPixels else 960
-        val canvasH = if (portraitMode) dm.heightPixels else 480
+        // layout87: landscape used to lay out at a fixed
+        // 960x480 with no scaling, so on a 1920px-wide tablet
+        // the whole settings menu shrank into the left half.
+        // Keep the 960x480 design sizes, grow the canvas to
+        // the real aspect (like the standby canvas, layout47)
+        // and scale the overlay to fill the screen.
+        // layout88: displayMetrics excludes the navigation bar
+        // area (1824px on the 1920px-wide tablet), so seeding
+        // the scale from it left a ~96px strip of standby
+        // peeking out on the right. The standby canvas avoids
+        // this by correcting from its actual window size; here
+        // use the real window bounds from the start.
+        val winBounds = try {
+            windowManager.currentWindowMetrics.bounds
+        } catch (_: Exception) {
+            null
+        }
+        val landW = winBounds?.width()?.takeIf { it > 0 } ?: dm.widthPixels
+        val landH = winBounds?.height()?.takeIf { it > 0 } ?: dm.heightPixels
+        val landScale = if (portraitMode) 1f else
+            minOf(landW / 960f, landH / 480f)
+                .coerceAtLeast(0.1f)
+        val canvasW = if (portraitMode) dm.widthPixels
+            else kotlin.math.ceil(landW / landScale).toInt()
+        val canvasH = if (portraitMode) dm.heightPixels
+            else kotlin.math.ceil(landH / landScale).toInt()
+        if (!portraitMode) {
+            pivotX = 0f
+            pivotY = 0f
+            scaleX = landScale
+            scaleY = landScale
+            post {
+                layoutParams = FrameLayout.LayoutParams(canvasW, canvasH)
+            }
+        }
         val marginX = if (portraitMode) spx(56) else 40
         val contentW = canvasW - marginX * 2
         val titleSize = if (portraitMode) spx(52) else 30
@@ -5916,9 +5993,9 @@ class MainActivity : Activity() {
         val headerH = if (portraitMode) spx(84) else 54
         val closeSize = if (portraitMode) spx(96) else 54
         val rowTitleSize = if (portraitMode) spx(40) else 22
-        val rowH = if (portraitMode) spx(100) else 38
+        val rowH = if (portraitMode) spx(100) else 44
         val rowPitch = if (portraitMode) spx(130) else 46
-        val firstRowY = if (portraitMode) spx(260) else 108
+        val firstRowY = if (portraitMode) spx(260) else 140
         val optTextSize = if (portraitMode) spx(36) else 19
         val optH = if (portraitMode) spx(76) else 36
         val optPadX = if (portraitMode) spx(36) else 24
@@ -5926,9 +6003,9 @@ class MainActivity : Activity() {
         val optMargin = if (portraitMode) spx(20) else 14
         val optRadius = if (portraitMode) spx(38).toFloat() else 24f
         val statusSize = if (portraitMode) spx(32) else 17
-        val switchW = if (portraitMode) spx(150) else 80
-        val switchH = if (portraitMode) spx(72) else 36
-        val switchMinW = if (portraitMode) spx(130) else 70
+        val switchW = if (portraitMode) spx(150) else 112
+        val switchH = if (portraitMode) spx(72) else 42
+        val switchMinW = if (portraitMode) spx(130) else 100
         // Portrait line count: 38 lines (the setting rows plus
         // the portrait-only continuation lines: mode note,
         // sensitivity, pair status, session-limit second line,
@@ -5981,7 +6058,7 @@ class MainActivity : Activity() {
                 }
             }
         }, 0, 0, canvasW, firstRowY)
-        place(label(L10n.t("設定", "Settings"), titleSize, true), marginX, headerY, if (portraitMode) spx(240) else 62, headerH)
+        place(label(L10n.t("設定", "Settings"), titleSize, true), marginX, headerY, if (portraitMode) spx(240) else 96, headerH)
         if (portraitMode) {
             place(
                 centeredIconButton(R.drawable.ic_close, L10n.t("閉じる", "Close"), spx(44), spx(48).toFloat()) {
@@ -5990,7 +6067,7 @@ class MainActivity : Activity() {
                 canvasW - marginX - closeSize, headerY + (headerH - closeSize) / 2, closeSize, closeSize,
             )
         } else {
-            place(roundButton(R.drawable.ic_close, L10n.t("閉じる", "Close")) { overlay.visibility = View.GONE }, 866, 28, 54, 54)
+            place(roundButton(R.drawable.ic_close, L10n.t("閉じる", "Close")) { overlay.visibility = View.GONE }, canvasW - marginX - closeSize, 28, 54, 54)
         }
         var rowIndex = 0
         val settingsRows = mutableListOf<Pair<String, LinearLayout>>()
@@ -6039,6 +6116,10 @@ class MainActivity : Activity() {
             maxValue: Int,
             initial: Int,
             format: (Int) -> String,
+            // layout93: optional captions at both ends of the
+            // bar (left, right), for sliders whose direction is
+            // not obvious from the number alone.
+            endLabels: Pair<String, String>? = null,
             onChange: (Int) -> Unit,
         ): Pair<SeekBar, TextView> {
             val thumbSize = if (portraitMode) spx(52) else 30
@@ -6058,17 +6139,21 @@ class MainActivity : Activity() {
                     android.content.res.ColorStateList.valueOf(0x33FFFFFF)
                 setPadding(thumbSize / 2, 0, thumbSize / 2, 0)
             }
-            // layout80: keep the title at the same size as
-            // other rows -- give it more weight and a higher
-            // autosize floor so it is not squeezed tiny by
-            // the bar.
+            // layout91: the layout80 autosize floor (3/4 of
+            // the row title size) was too high for titles
+            // carrying a default value -- "無音で終了（初期値
+            // 15秒）" and friends were clipped before the
+            // number in portrait. Give the title half the
+            // flexible width and let autosize shrink to half
+            // size when needed, so the whole title including
+            // the default stays readable in both orientations.
             (getChildAt(0) as? TextView)?.let { titleView ->
                 titleView.setAutoSizeTextTypeUniformWithConfiguration(
-                    rowTitleSize * 3 / 4, rowTitleSize, 1,
+                    rowTitleSize / 2, rowTitleSize, 1,
                     android.util.TypedValue.COMPLEX_UNIT_PX,
                 )
                 (titleView.layoutParams as? LinearLayout.LayoutParams)
-                    ?.weight = 1.3f
+                    ?.weight = 1.5f
             }
             val value = label(format(bar.progress), rowTitleSize, true).apply {
                 gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -6083,29 +6168,65 @@ class MainActivity : Activity() {
                 override fun onStartTrackingTouch(seekBar: SeekBar) {}
                 override fun onStopTrackingTouch(seekBar: SeekBar) {}
             })
-            addView(bar, LinearLayout.LayoutParams(0, rowH, 1.7f).apply { marginStart = optMargin })
+            // layout93: end captions flank the bar. Fixed widths
+            // (wider in English, where the words are longer) with
+            // autosize shrink so nothing is clipped in either
+            // orientation; the value column narrows to make room
+            // (the mic value is at most 4 digits).
+            fun endLabel(text: String, width: Int): TextView =
+                label(text, statusSize).apply {
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    setTextColor(0xFFB4C1DF.toInt())
+                    setAutoSizeTextTypeUniformWithConfiguration(
+                        if (portraitMode) spx(18) else 11, statusSize, 1,
+                        android.util.TypedValue.COMPLEX_UNIT_PX,
+                    )
+                }.also {
+                    addView(
+                        it,
+                        LinearLayout.LayoutParams(width, rowH)
+                            .apply { marginStart = optMargin },
+                    )
+                }
+            if (endLabels != null) {
+                endLabel(
+                    endLabels.first,
+                    if (portraitMode) spx(if (L10n.english) 100 else 76)
+                    else if (L10n.english) 76 else 48,
+                )
+            }
+            addView(bar, LinearLayout.LayoutParams(0, rowH, 1.5f).apply { marginStart = optMargin })
+            if (endLabels != null) {
+                endLabel(
+                    endLabels.second,
+                    if (portraitMode) spx(if (L10n.english) 140 else 76)
+                    else if (L10n.english) 108 else 48,
+                )
+            }
             addView(
                 value,
-                LinearLayout.LayoutParams(if (portraitMode) spx(190) else 118, rowH)
-                    .apply { marginStart = optMargin },
+                LinearLayout.LayoutParams(
+                    if (endLabels != null) {
+                        if (portraitMode) spx(110) else 72
+                    } else {
+                        if (portraitMode) spx(170) else 118
+                    },
+                    rowH,
+                ).apply { marginStart = optMargin },
             )
             return bar to value
         }
-        // Call path setting. The 音声/映像 choice is the path
-        // for calls to the main chat; a call to a destination
-        // side chat always takes the video path (the only one
-        // that can carry the destination in SDK v0.1.0), which
-        // the note line under / beside the label says.
         // layout36: UI language (Japanese default / English).
         val language = row(L10n.t("言語", "Language"))
         languageButtons = listOf("日本語", "English").mapIndexed { index, name ->
             language.option(name) { EchoMuseRuntime.setEnglishUi(index == 1) }
         }
-        // layout80: echo guard (設定 category). Default off;
+        // layout80/95: loop prevention (設定 category). Default off;
         // turning it on asks first, because Muse cannot be
         // interrupted while speaking with it on.
         echoGuardSwitch = android.widget.Switch(context).apply {
-            contentDescription = L10n.t("エコー対策", "Echo guard")
+            contentDescription = L10n.t("ループ防止（割り込み不可）", "Loop prevention (no barge-in)")
             thumbTintList = android.content.res.ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(mint, Color.LTGRAY))
             switchMinWidth = switchMinW
@@ -6118,11 +6239,11 @@ class MainActivity : Activity() {
                         this@MainActivity,
                         android.R.style.Theme_DeviceDefault_Dialog_Alert,
                     )
-                        .setTitle(L10n.t("エコー対策をオンにする？", "Turn on echo guard?"))
+                        .setTitle(L10n.t("ループ防止をオンにする？", "Turn on loop prevention?"))
                         .setMessage(
                             L10n.t(
-                                "Museが話してる間はマイクの音を送らなくなるから、途中で割り込めなくなるよ。タブレットでMuseの声を拾ってループするとき用だよ。",
-                                "Mic audio is not sent while Muse is speaking, so you cannot interrupt mid-sentence. For tablets that pick up Muse's own voice and loop.",
+                                "Museがしゃべっている間マイクを止めるのでループしませんが、割り込みもできません。割り込みたいときはこれをオフにして、エコーキャンセル実験をオンにしてください。",
+                                "The mic is muted while Muse is speaking, so the conversation won't loop, but you also can't interrupt. To interrupt, turn this off and turn on the echo-cancel experiment instead.",
                             ),
                         )
                         .setPositiveButton(L10n.t("オンにする", "Turn on")) { _, _ ->
@@ -6136,19 +6257,43 @@ class MainActivity : Activity() {
                 }
             }
         }
-        row(L10n.t("エコー対策", "Echo guard")).addView(echoGuardSwitch, switchW, switchH)
-        val modes = row(L10n.t("メイン宛ての経路", "Main chat path"))
-        val modeNote = label(L10n.t("サイドチャット宛ては常に映像経路", "Side chats always use video"), statusSize).apply { setTextColor(0xFFB4C1DF.toInt()) }
-        if (portraitMode) {
-            row("", divider = false).addView(modeNote)
-        } else {
-            modes.addView(modeNote)
-        }
-        modeButtons = listOf(L10n.t("音声", "Voice"), L10n.t("映像", "Video")).mapIndexed { index, name ->
-            modes.option(name) {
-                if (EchoMuseRuntime.state.value.videoCallEnabled != (index == 1)) EchoMuseRuntime.toggleVideoCallMode()
+        row(L10n.t("ループ防止（割り込み不可）", "Loop prevention (no barge-in)")).addView(echoGuardSwitch, switchW, switchH)
+        // layout89/95: echo-cancel experiment, right under loop
+        // prevention. Turning it on asks first (layout95),
+        // Default off; call-only AEC test (see manual).
+        echoExperimentSwitch = android.widget.Switch(context).apply {
+            contentDescription = L10n.t("エコーキャンセル実験（通話中のみ）", "Echo-cancel experiment (call only)")
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(mint, Color.LTGRAY))
+            switchMinWidth = switchMinW
+            setOnClickListener {
+                if (isChecked) {
+                    // Revert until confirmed, like loop prevention.
+                    isChecked = false
+                    AlertDialog.Builder(
+                        this@MainActivity,
+                        android.R.style.Theme_DeviceDefault_Dialog_Alert,
+                    )
+                        .setTitle(L10n.t("エコーキャンセル実験をオンにする？", "Turn on echo-cancel experiment?"))
+                        .setMessage(
+                            L10n.t(
+                                "通話中だけ録音の方式が変わります。ループ防止をオフにして組み合わせると、Museの声でループしにくくなり、途中で割り込めるようになるかもしれません。両方オンだとループ防止が優先で、割り込めません。音量や音の出方がおかしくなったら、オフに戻してください。Hey Museには影響しません。",
+                                "This changes how the mic records, only during calls. Combined with loop prevention off, it may stop Muse's voice from looping and let you interrupt mid-sentence. If both are on, loop prevention wins and you can't interrupt. If the volume or audio routing feels wrong, turn it back off. Hey Muse standby is unaffected.",
+                            ),
+                        )
+                        .setPositiveButton(L10n.t("オンにする", "Turn on")) { _, _ ->
+                            EchoMuseRuntime.setEchoExperimentEnabled(true)
+                            echoExperimentSwitch.isChecked = true
+                        }
+                        .setNegativeButton(L10n.t("やめる", "Cancel"), null)
+                        .show()
+                } else {
+                    EchoMuseRuntime.setEchoExperimentEnabled(false)
+                }
             }
         }
+        row(L10n.t("エコーキャンセル実験（通話中のみ）", "Echo-cancel experiment (call only)"))
+            .addView(echoExperimentSwitch, switchW, switchH)
         wakeSwitch = android.widget.Switch(context).apply {
             contentDescription = L10n.t("Hey Muse の音声待受", "Hey Muse voice standby")
             thumbTintList = android.content.res.ColorStateList(
@@ -6246,12 +6391,17 @@ class MainActivity : Activity() {
         // silence clock. Slider is threshold/10 (5-200);
         // lower = more sensitive. Raise it when aircon or
         // other room noise keeps resetting the timer.
+        // layout93: the number alone reads backwards (smaller
+        // looks less sensitive), so caption both ends of the
+        // bar: left = sensitive, right = less sensitive.
         val micThreshold = row(L10n.t("マイク感度（初期値 400）", "Mic sensitivity (default 400)"))
         val (micBar, micValue) = micThreshold.slider(
             EchoMuseRuntime.MIC_VOICE_THRESHOLD_MIN / 10,
             EchoMuseRuntime.MIC_VOICE_THRESHOLD_MAX / 10,
             EchoMuseRuntime.state.value.micVoiceThreshold / 10,
             format = { p -> "${p * 10}" },
+            endLabels = L10n.t("敏感", "Sensitive") to
+                L10n.t("鈍感", "Less sensitive"),
         ) { p -> EchoMuseRuntime.setMicVoiceThreshold(p * 10) }
         micThresholdSlider = micBar
         micThresholdValue = micValue
@@ -6405,6 +6555,14 @@ class MainActivity : Activity() {
                 switchMinWidth = switchMinW
                 setOnClickListener {
                     uiPrefs().edit().putBoolean("show_$id", isChecked).apply()
+                    // layout87: data widgets rebuild only on key
+                    // change; invalidate so on/off applies now,
+                    // then re-render the standby behind settings.
+                    lastWeeklyKey = null
+                    lastCalendarKey = null
+                    lastLandscapeCalKey = null
+                    annivRenderKey = ""
+                    renderStandby(EchoMuseRuntime.state.value)
                     applyShowPrefs()
                 }
             }
@@ -6844,7 +7002,7 @@ class MainActivity : Activity() {
         content.place(exitButton, (canvasW - exitW) / 2, exitY, exitW, exitH)
         // layout78/80: category filter bar pinned under the
         // header. 設定 first (language at its head, plus
-        // 常時全面 and エコー対策), then 通話/待受/株価/
+        // 常時全面 and ループ防止), then 通話/待受/株価/
         // カメラ・防犯. Initial category is 設定 (index 0).
         // Continuation rows carry their parent row's title
         // (see settingsRows), so sub-lines stay with parents.
@@ -6852,15 +7010,19 @@ class MainActivity : Activity() {
             L10n.t("マニュアル", "Manual") to emptyList(),
             L10n.t("設定", "Settings") to listOf(
                 "言語", "Bluetooth", "トークン", "バージョン", "ログ",
-                "エコー", "常時全面",
+                "エコー", "ループ防止", "Loop prevention", "Echo-cancel",
+                "常時全面", "メニューを自動で隠す",
+                "Auto-hide menu",
+                // layout91: background photos and the night
+                // schedule live in Settings, not Standby.
+                "背景", "夜間", "Background", "Night",
             ),
             L10n.t("通話", "Call") to listOf(
-                "経路", "Hey Muse", "セッション", "無音", "マイク感度",
-                "字幕", "カウントダウン", "枠の",
+                "Hey Muse", "セッション", "無音", "マイク感度",
+                "字幕", "カウントダウン", "枠の", "宛先", "Destination",
             ),
             L10n.t("待受", "Standby") to listOf(
                 "表示", "行数", "文字色", "天気", "地域", "カレンダー",
-                "背景", "メニュー", "宛先", "夜間",
             ),
             L10n.t("株価", "Stocks") to listOf("株価", "チャート"),
             L10n.t("カメラ・防犯", "Camera") to listOf(
@@ -6884,16 +7046,16 @@ class MainActivity : Activity() {
         // text, table of contents buttons jump to sections.
         val manualSections = listOf(
             L10n.t("話しかけ方", "Talking to Muse") to L10n.t(
-                "「タップして話す」ボタンを押すか、「Hey Muse」と呼びかけると通話が始まります。\n・通話の開始はこの2つだけです。アバターや他の場所を触っても始まりません。\n・起動した直後でも「Hey Muse」は聞き取ります。接続が終わる前でも大丈夫です。\n・話し終わってしばらく黙ると、自動で通話が終わります。時間は設定の「通話」で変えられます。\n・エアコンの音などで無音判定が止まるときは、「通話」のマイク感度を大きくしてみてください。",
-                "Tap the \"Tap to talk\" button, or say \"Hey Muse\" to start a call.\n- These are the only two ways to start; touching the avatar or elsewhere does nothing.\n- \"Hey Muse\" works right after startup, even before connecting finishes.\n- Staying silent for a while ends the call automatically. Adjust the time under Call settings.\n- If room noise keeps resetting the silence timer, raise Mic sensitivity under Call.",
+                "「タップして話す」ボタンを押すか、「Hey Muse」と呼びかけると通話が始まります。\n・通話の開始はこの2つだけです。アバターや他の場所を触っても始まりません。\n・起動した直後でも「Hey Muse」は聞き取ります。接続が終わる前でも大丈夫です。\n・話し終わってしばらく黙ると、自動で通話が終わります。時間は設定の「通話」で変えられます。\n・エアコンの音などで無音判定が止まるときは、「通話」のマイク感度を「鈍感」側（右）へ大きくしてみてください。数字が小さいほど敏感です。",
+                "Tap the \"Tap to talk\" button, or say \"Hey Muse\" to start a call.\n- These are the only two ways to start; touching the avatar or elsewhere does nothing.\n- \"Hey Muse\" works right after startup, even before connecting finishes.\n- Staying silent for a while ends the call automatically. Adjust the time under Call settings.\n- If room noise keeps resetting the silence timer, move Mic sensitivity under Call toward \"Less sensitive\" (right). Smaller numbers are more sensitive.",
             ),
             L10n.t("画面の並べ替え", "Arranging widgets") to L10n.t(
                 "待受画面をダブルタップすると配置パネルが出ます（横画面）。\n・ウィジェットをドラッグで好きな場所へ動かせます。\n・選んだウィジェットは大きさ（50〜200%）、背景色、濃さ（透過率）を変えられます。\n・配置パネル自体も「ドラッグで移動」の文字を掴んで動かせます。\n・「デフォルトに戻す」は確認が出てから全部戻ります。\n・縦画面はダブルタップで並べ替えモードになり、ドラッグで順番を入れ替えられます。色と濃さもそこで変えられます。",
                 "Double-tap the standby screen to open the layout panel (landscape).\n- Drag widgets anywhere you like.\n- The selected widget can change size (50-200%), background colour and opacity.\n- Drag the panel itself by its \"Drag to move\" label.\n- \"Reset to default\" asks first, then resets everything.\n- In portrait, double-tap opens reorder mode: drag to change the order, and change colour/opacity there too.",
             ),
             L10n.t("表示オン・オフと行数", "Showing/hiding & rows") to L10n.t(
-                "設定の「待受」で、時計・天気・週間予報・これから2時間・今日は何の日・予定・付箋・タップして話すなどを個別に出したり隠したりできます。\n・「今日は何の日」「予定」「付箋」は表示する行数（1〜8行）を選べます。多いときは自動で滑らかにスクロールします。\n・行数を変えたら、一度画面を回転するか再起動すると反映されます。",
-                "Under Standby settings you can show or hide each widget: clock, weather, weekly forecast, next 2 hours, anniversary, schedule, sticky note, tap-to-talk and more.\n- Anniversary, schedule and sticky note rows can be 1-8; overflow scrolls smoothly on its own.\n- After changing rows, rotate the screen or restart once to apply.",
+                "設定の「待受」で、時計・天気・週間予報・これから2時間・今日は何の日・予定・付箋・タップして話すなどを個別に出したり隠したりできます。\n・「今日は何の日」「予定」「付箋」は表示する行数（1〜8行）を選べます。多いときは自動で滑らかにスクロールします。\n・行数を変えたら、一度画面を回転するか再起動すると反映されます。\n・背景写真と、夜間モードの自動切替（開始・終了時刻）は、設定の「設定」にあります。",
+                "Under Standby settings you can show or hide each widget: clock, weather, weekly forecast, next 2 hours, anniversary, schedule, sticky note, tap-to-talk and more.\n- Anniversary, schedule and sticky note rows can be 1-8; overflow scrolls smoothly on its own.\n- After changing rows, rotate the screen or restart once to apply.\n- Background photos and the night mode schedule (start/end times) are under Settings.",
             ),
             L10n.t("付箋（メモ）", "Sticky note") to L10n.t(
                 "付箋は複数件貼れます。頼むたびに1件ずつ増えて、多いときはスクロールします（最大20件）。\n・メインのチャットで自分のMuseに「付箋に○○って書いて」「メモ帳に○○」と頼むと、この端末の付箋に追加されます。\n・1件だけ消したいときは「付箋の○○を消して」と頼んでください。全部消すときは「付箋を全部消して」です。\n・行数と文字色（ピンク・白・黄・水色・緑）は設定の「待受」で変えられます。\n・アプリを終了しても付箋は残ります。再起動してもそのまま表示されます。",
@@ -6907,9 +7069,9 @@ class MainActivity : Activity() {
                 "・写真：メインのチャットで「写真撮って」「見て」と頼むと、インカメラで撮って返事が来ます。\n・遠隔撮影：離れた場所からでもメインのチャット経由で撮れます。連写枚数・間隔・画質は設定の「カメラ・防犯」で変えられます。\n・防犯モード：オンにすると動きを検知して連写をメインへ送ります。明示的に切るまでオンのままです。警報音声、検知感度、1日の送信上限も同じ場所で設定できます。\n・警報帯は画面の一番下に固定で出ます。",
                 "- Photo: ask in your main chat to take a photo / look, and the front camera replies.\n- Remote capture works from afar via the main chat; burst count, interval and quality are under Camera settings.\n- Security mode detects motion and sends bursts to your main chat; it stays on until you turn it off. Alarm voice, sensitivity and daily send limit are in the same place.\n- The alert band is fixed at the very bottom of the screen.",
             ),
-            L10n.t("エコー対策", "Echo guard") to L10n.t(
-                "タブレットなどでMuseの声をマイクが拾って会話がループするときは、設定の「設定」にある「エコー対策」をオンにしてください。\n・Museが話している間はマイクの音を送らなくなるので、途中で割り込んで話すことはできなくなります。\n・最初はオフです。スマホで問題なければオフのままで大丈夫です。",
-                "If the device picks up Muse's own voice and the conversation loops (common on tablets), turn on Echo guard under Settings.\n- While Muse speaks, mic audio is not sent, so you cannot interrupt mid-sentence.\n- It starts off; leave it off if your phone works fine.",
+            L10n.t("ループ防止・エコーキャンセル", "Loop prevention & echo cancel") to L10n.t(
+                "タブレットなどでMuseの声をマイクが拾って会話がループするとき用の設定が、設定の「設定」に2つあります。\n・「ループ防止（割り込み不可）」をオンにすると、Museがしゃべっている間マイクを止めるのでループしませんが、途中で割り込んで話すこともできなくなります。最初はオフです。スマホで問題なければオフのままで大丈夫です。\n・その下の「エコーキャンセル実験（通話中のみ）」は、端末のエコーキャンセラーで割り込みできるか試す実験用です。割り込みたいときは「ループ防止」をオフにして「エコーキャンセル実験」をオンにしてください。ループしにくくなり、途中で割り込めるようになるかもしれません。\n・両方オンだとループ防止が優先で、割り込めません。\n・実験は通話中だけマイクの方式が変わり、待受のHey Museには影響しません。音量や音の出方が変わったり、うまくいかなかったりしたらオフに戻してください。",
+                "Two settings under Settings help when the device picks up Muse's own voice and the conversation loops (common on tablets).\n- \"Loop prevention (no barge-in)\" mutes the mic while Muse speaks, so it won't loop, but you also can't interrupt mid-sentence. It starts off; leave it off if your phone works fine.\n- \"Echo-cancel experiment (call only)\" below it tests whether the device echo canceller allows interrupting. To interrupt, turn loop prevention off and the experiment on; it may stop the looping and let you cut in.\n- If both are on, loop prevention wins and you can't interrupt.\n- The experiment changes the mic mode only during calls; Hey Muse standby is unaffected. Turn it back off if volume/routing feels wrong or it does not help.",
             ),
             L10n.t("画面固定", "Screen pinning") to L10n.t(
                 "このアプリは起動すると自動で画面固定（アプリ固定）に入ります。縦でも横でも固定され、スクリーンセーバー等に邪魔されません。\n・解除したいときは設定の「設定」で「常時全面」をオフにしてください。\n・固定を外すときにPINを聞かれるのはAndroid標準の本人確認で、アプリ側では消せません。置きっぱなし専用端末なら、端末の画面ロックを「なし」か「スワイプ」にすると聞かれなくなります。",
@@ -6918,6 +7080,10 @@ class MainActivity : Activity() {
             L10n.t("連携・トークン", "Pairing & token") to L10n.t(
                 "・トークンは、この端末があなたのMuseとつながるための合言葉です。パスワードと同じなので、人に見せたりSNSやチャットに貼ったりしないでください。\n・発行はスマホやPCで gadgets.muse.ai/settings/sdk-tokens から。\n・ペアリングはMuseアプリの「設定 → デバイス」で、一番下までスクロールして「コミュニティデバイスを許可」をオンにし、右上の「＋」からこの端末を選んでください。",
                 "- The token is the passphrase linking this device to your Muse. Treat it like a password: never share it.\n- Issue one at gadgets.muse.ai/settings/sdk-tokens.\n- To pair: in the Muse app, Settings -> Devices, scroll to the bottom, turn on \"Allow community devices\", then tap + at top right and pick this device.",
+            ),
+            L10n.t("宛先チャット", "Destination chat") to L10n.t(
+                "話しかけた内容や写真の送り先を、メインのチャットからサイドチャットへ切り替えられます。設定の「通話」にある「宛先チャット」で操作します。\n・「切替」は登録済みの宛先だけを順番に切り替えます（メイン→登録した宛先→メイン）。登録が空だと押しても何も起きません。\n・「新規作成」は新しい宛先を1件作って選びます。チャットの名前は後でMuseアプリ側で付けられます。\n・スマホのMuseアプリで今使っているサイドチャットを宛先にしたいときは、そのサイドチャットで自分のMuseに「このチャットをキオスクの宛先にして」と頼んでください。キオスク側を触らなくても、Museがこの端末へ登録して宛先をそのサイドチャットへ切り替えてくれます。\n・メインに戻したいときも、Museに「キオスクの宛先をメインに戻して」と頼むか、端末の「切替」でメインまで回してください。\n・通話はメイン宛てでもサイドチャット宛てでも音声通話で、字幕が出ます。",
+                "Calls and photos can go to a side chat instead of the main chat. Use \"Destination chat\" under Call settings.\n- \"Switch\" cycles only through saved destinations (main -> saved -> main); with none saved it does nothing.\n- \"New\" creates and selects a fresh destination; name the chat later in the Muse app.\n- To use a side chat from the Muse app on your phone, ask your Muse in that side chat: \"make this chat the kiosk destination\". Without touching the kiosk, Muse registers it on this device and switches the destination to that side chat.\n- To return to main, ask Muse to switch the kiosk destination back to main, or cycle with \"Switch\" on the device.\n- Calls are voice calls for both main and side chats, with captions.",
             ),
             L10n.t("困ったとき", "If you get stuck") to L10n.t(
                 "分からなくなったら、自分のMuseに聞いてください。画面の写真を送ると伝わりやすいです。\n・このアプリは、出来上がりをそのまま使うことも、自分のMuseに「あれ直して、これ直して」と頼んで自由に変更することもできます。あなたの好みに合わせたKiosk Museに育ててください。",
@@ -7012,7 +7178,24 @@ class MainActivity : Activity() {
         val catButtons = mutableListOf<TextView>()
         fun applyCategory(index: Int) {
             var y = firstRowY
-            for ((title, line) in settingsRows) {
+            // layout91/92: Call category order -- "Hey Muse で
+            // 呼び出す" first, then "宛先チャット"; the rest
+            // keep creation order (stable sort). Continuation
+            // rows carry their parent title, so groups stay
+            // together.
+            val orderedRows = if (index == 2) {
+                settingsRows.sortedBy { (title, _) ->
+                    when {
+                        title.contains("Hey Muse") -> 0
+                        title.contains("宛先") ||
+                            title.contains("Destination") -> 1
+                        else -> 2
+                    }
+                }
+            } else {
+                settingsRows
+            }
+            for ((title, line) in orderedRows) {
                 val show = categoryOf(title) == index
                 line.visibility = if (show) View.VISIBLE else View.GONE
                 if (show) {
@@ -7060,9 +7243,14 @@ class MainActivity : Activity() {
                 },
             )
         }
+        // layout88: landscape catBar used to sit at y=58,
+        // overlapping the header band (title y28..82, close
+        // button y28..82); its opaque background covered the
+        // lower half of both. It now sits below the header
+        // and firstRowY moved down to clear it.
         place(
             catBar, marginX,
-            if (portraitMode) spx(150) else 58,
+            if (portraitMode) spx(150) else 90,
             contentW, if (portraitMode) spx(90) else 40,
         )
         applyCategory(1)
@@ -7960,8 +8148,6 @@ class MainActivity : Activity() {
                 settingsOverlay.visibility = View.GONE
                 userScrolledUp = false
                 jumpLatestBtn.visibility = View.GONE
-                lastLiveVideoW = 0
-                lastLiveVideoH = 0
             }
         }
         val applyLowBrightness = st.nightDimEnabled && stage != ScreenStage.CALL
@@ -8230,8 +8416,7 @@ class MainActivity : Activity() {
         setupContainer.visibility = if (stage == ScreenStage.SETUP) View.VISIBLE else View.GONE
 
         if (stage != ScreenStage.STANDBY) walk.stop()
-        // The live H.264 decoder and local avatar clips share the hardware decoder.
-        if (stage == ScreenStage.SETUP || (stage == ScreenStage.CALL && st.callUsesVideo)) releaseClip()
+        if (stage == ScreenStage.SETUP) releaseClip()
         ensureStillBitmapLoaded(st.avatarAssets)
 
         when (stage) {
@@ -8300,7 +8485,7 @@ class MainActivity : Activity() {
             talk.text = action
             val pillW = (talk.layoutParams as? FrameLayout.LayoutParams)?.width ?: -1
             var contentW = talk.paint.measureText(action) +
-                if (blocked || st.errorSeverity != ErrorSeverity.NONE) 0 else 40
+                if (blocked || st.errorSeverity != ErrorSeverity.NONE) 0 else talkTextPx * 11 / 10 + 10
             // layout23: in landscape the pill is a fixed 300 wide,
             // so a long label (L10n.t("マイクアイコンをタップでON", "Tap the mic icon to turn on"))
             // would ellipsize. Scale the text down just enough
@@ -8311,7 +8496,7 @@ class MainActivity : Activity() {
                     .coerceAtLeast(13f)
                 talk.setTextSize(TypedValue.COMPLEX_UNIT_PX, fitPx)
                 contentW = talk.paint.measureText(action) +
-                    if (blocked || st.errorSeverity != ErrorSeverity.NONE) 0 else 40
+                    if (blocked || st.errorSeverity != ErrorSeverity.NONE) 0 else talkTextPx * 11 / 10 + 10
             }
             val inset = when {
                 blocked || st.errorSeverity != ErrorSeverity.NONE -> 12
@@ -8337,7 +8522,7 @@ class MainActivity : Activity() {
             }
             talk.setTextColor(Color.WHITE)
             if (blocked || st.errorSeverity != ErrorSeverity.NONE) talk.setCompoundDrawables(null, null, null, null)
-            else talk.icon(R.drawable.ic_mic, 30, Color.WHITE)
+            else talk.icon(R.drawable.ic_mic, (talkTextPx * 11 / 10).coerceAtLeast(30), Color.WHITE)
         }
         if (micState.tag != muted) {
             micState.tag = muted
@@ -8423,6 +8608,8 @@ class MainActivity : Activity() {
         }
         renderBoard(st)
         renderAnniversaries(st)
+        // layout87: final authoritative show/hide pass.
+        applyShowPrefs()
     }
 
     // ---- Standby board (weather / warnings) ----
@@ -8726,12 +8913,21 @@ class MainActivity : Activity() {
 
     private fun applyShowPrefs() {
         portraitStack?.let { stack -> stack.post { fitPortraitStack(stack) } }
-        // layout86: landscape and portrait keep separate view
-        // instances per id; merging into one map let portrait
-        // views overwrite landscape ones, so hiding news/stock/
-        // charts never reached the landscape copies. Apply to
-        // both lists, and set ticker/chart visibility both ways
-        // (they are created VISIBLE regardless of the pref).
+        // layout86/87: landscape and portrait keep separate
+        // view instances per id; apply to both lists. This is
+        // the authoritative show/hide pass and renderStandby
+        // runs it again after the board/anniversary renders,
+        // so no render function can resurrect a widget the
+        // user turned off. Simple widgets (no data-dependent
+        // hiding) are set both ways here; data widgets
+        // (anniv/weather/weekly/calendar/precip) are forced
+        // GONE when off and left to their renderers when on
+        // (those renderers also check the pref now, and the
+        // settings toggle invalidates their rebuild keys).
+        val editing = landscapeEditMode || reorderMode
+        val simple = setOf(
+            "clock", "talk", "sticky", "news", "stock",
+        )
         val all = landscapeWidgets + portraitWidgets +
             listOfNotNull(
                 if (::precipPanel.isInitialized) "precip" to precipPanel else null,
@@ -8741,29 +8937,36 @@ class MainActivity : Activity() {
             )
         for ((id, view) in all) {
             if (id == "avatar") continue
-            if (id == "news" || id == "stock" || id.startsWith("chart")) {
-                view.visibility =
-                    if (showWidget(id)) View.VISIBLE else View.GONE
-            } else if (!showWidget(id)) {
-                view.visibility = View.GONE
+            when {
+                !showWidget(id) -> view.visibility = View.GONE
+                id in simple || id.startsWith("chart") ->
+                    view.visibility = View.VISIBLE
+                id == "precip" -> view.visibility =
+                    if ((editing && !portraitMode) ||
+                        !lastPrecipText.isNullOrEmpty()
+                    ) {
+                        View.VISIBLE
+                    } else {
+                        View.GONE
+                    }
+                // anniv/weather/weekly/calendar: renderer owns
+                // the on-state (data may legitimately hide it).
+                else -> Unit
             }
         }
-        val editing = landscapeEditMode || reorderMode
-        if (showWidget("precip") && ::precipPanel.isInitialized) {
-            precipPanel.visibility =
-                if (editing || !lastPrecipText.isNullOrEmpty()) {
-                    View.VISIBLE
-                } else {
-                    View.GONE
-                }
+        // layout87: portrait clock lives in the hero card, not
+        // in portraitWidgets, so its pref never did anything.
+        if (portraitMode && ::clockTextView.isInitialized) {
+            val vis = if (showWidget("clock")) View.VISIBLE else View.GONE
+            clockTextView.visibility = vis
+            if (::dateTextView.isInitialized) dateTextView.visibility = vis
         }
-        val stickyView = stickyWidget ?: if (::pinnedNoticeView.isInitialized) {
-            pinnedNoticeView
-        } else {
-            null
-        }
-        if (showWidget("sticky") && stickyView != null) {
-            stickyView.visibility = View.VISIBLE
+        // Portrait precip divider follows the panel (the
+        // weather renderer refines this when data changes).
+        if (portraitMode && ::weatherCard.isInitialized &&
+            !showWidget("precip")
+        ) {
+            (weatherCard.tag as? View)?.visibility = View.GONE
         }
     }
 
@@ -8779,7 +8982,14 @@ class MainActivity : Activity() {
         if (precip != lastPrecipText) {
             lastPrecipText = precip
             precipPanel.visibility =
-                if (showWidget("precip")) View.VISIBLE else View.GONE
+                if (showWidget("precip") &&
+                    (landscapeEditMode || reorderMode ||
+                        !precip.isNullOrEmpty())
+                ) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                }
             precipTextView.text = if (precip.isNullOrEmpty()) {
                 L10n.t("直近2時間の雨はありません", "No rain in the next 2 hours")
             } else {
@@ -8794,9 +9004,17 @@ class MainActivity : Activity() {
             it.dateLabel + it.weekdayLabel + it.weatherCode + it.tempMax + "/" + it.tempMin +
                 if (it.tempsActual) "A" else ""
         }
+        // layout87: set weekly visibility every render, not
+        // only on data change, so toggling the pref applies
+        // immediately in both directions.
+        weeklyPanel.visibility =
+            if (days.isEmpty() || !showWidget("weekly")) {
+                View.GONE
+            } else {
+                View.VISIBLE
+            }
         if (weeklyKey != lastWeeklyKey) {
             lastWeeklyKey = weeklyKey
-            weeklyPanel.visibility = if (days.isEmpty() || !showWidget("weekly")) View.GONE else View.VISIBLE
             days.take(7).forEachIndexed { i, day ->
                 val col = weeklyColumns[i]
                 col.root.visibility = View.VISIBLE
@@ -9045,12 +9263,15 @@ class MainActivity : Activity() {
     private fun applyLandscapeCalendarLayout(shown: Boolean) {
         landscapeCalShown = shown
         if (shown) {
-            // Halo/rim share the disc center (160,115).
-            setLandscapeLp(standbyAvatarHalo, 37, 0, 246, 246)
+            // layout87: frame hugs the halo (246 wide, disc
+            // centre at frame x=123); frame left 677 keeps
+            // the disc exactly where the old 320-wide frame
+            // at 640 put it (centre panel x=800).
+            setLandscapeLp(standbyAvatarHalo, 0, 0, 246, 246)
             standbyAvatarHalo.background = roundedBg(0x17FFFFFF, 123f)
-            setLandscapeLp(standbyAvatarRim, 41, 4, 238, 238)
+            setLandscapeLp(standbyAvatarRim, 4, 4, 238, 238)
             standbyAvatarRim.background = roundedBg(0x75FFFFFF, 119f)
-            setLandscapeLp(standbyPrimaryCard, 45, 8, 230, 230)
+            setLandscapeLp(standbyPrimaryCard, 8, 8, 230, 230)
             standbyPrimaryCard.background = roundedBg(Color.WHITE, 115f)
             standbyPrimaryCard.outlineProvider = roundedOutline(115f)
             setLandscapeLp(standbyAvatarImage, 10, 20, 211, 211)
@@ -9059,14 +9280,14 @@ class MainActivity : Activity() {
             standbyPrimaryTitle.setPadding(34, 0, 34, 0)
             // Plate spans group y=206..236, 8px above the
             // calendar card top (group y=244).
-            destPlateCenterX = 160
+            destPlateCenterX = 123
             destPlateBottomY = 229
         } else {
-            setLandscapeLp(standbyAvatarHalo, 2, 0, 316, 316)
+            setLandscapeLp(standbyAvatarHalo, 0, 0, 316, 316)
             standbyAvatarHalo.background = roundedBg(0x17FFFFFF, 158f)
-            setLandscapeLp(standbyAvatarRim, 4, 2, 312, 312)
+            setLandscapeLp(standbyAvatarRim, 2, 2, 312, 312)
             standbyAvatarRim.background = roundedBg(0x75FFFFFF, 156f)
-            setLandscapeLp(standbyPrimaryCard, 6, 4, 308, 308)
+            setLandscapeLp(standbyPrimaryCard, 4, 4, 308, 308)
             standbyPrimaryCard.background = roundedBg(Color.WHITE, 154f)
             standbyPrimaryCard.outlineProvider = roundedOutline(154f)
             setLandscapeLp(standbyAvatarImage, 13, 28, 282, 282)
@@ -9074,7 +9295,7 @@ class MainActivity : Activity() {
             standbyPrimaryTitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, 27f)
             standbyPrimaryTitle.setPadding(54, 0, 54, 0)
             // Plate spans group y=284..314.
-            destPlateCenterX = 160
+            destPlateCenterX = 158
             destPlateBottomY = 303
         }
         layoutDestPlate()
@@ -9088,9 +9309,22 @@ class MainActivity : Activity() {
         val portraitLp =
             standbyPortrait.layoutParams as? FrameLayout.LayoutParams
         if (portraitLp != null) {
+            // Tight frame: width = halo width, left margin
+            // compensates so the disc centre (panel x=800)
+            // and any saved drag offset stay put, while
+            // clamp/drag/hit-test now use the tight width --
+            // at 200% the disc itself can reach the screen
+            // edge instead of stopping a frame-margin short.
+            val frameW = if (shown) 246 else 316
             val frameH = if (shown) 252 else 324
-            if (portraitLp.height != frameH) {
+            val frameX = if (shown) 677 else 642
+            if (portraitLp.width != frameW ||
+                portraitLp.height != frameH ||
+                portraitLp.leftMargin != frameX
+            ) {
+                portraitLp.width = frameW
                 portraitLp.height = frameH
+                portraitLp.leftMargin = frameX
                 standbyPortrait.layoutParams = portraitLp
             }
         }
@@ -9181,6 +9415,14 @@ class MainActivity : Activity() {
      */
     private fun updateLandscapeCalendarCard() {
         if (portraitMode || !::landscapeCalCard.isInitialized) return
+        if (!showWidget("calendar")) {
+            // Avatar grows back to full size, card hides, and
+            // the rebuild key stays unconsumed for re-enable.
+            applyLandscapeCalendarLayout(false)
+            landscapeCalCard.visibility = View.GONE
+            stopLandscapeCalScroll()
+            return
+        }
         val st = EchoMuseRuntime.state.value
         val zone = java.time.ZoneId.systemDefault()
         val nowLdt = LocalDateTime.now()
@@ -9385,30 +9627,17 @@ class MainActivity : Activity() {
             CallPhase.SPEAKING -> L10n.t("${st.museName} が話しています", "${st.museName} is speaking")
             CallPhase.IDLE -> ""
         }
-        // Keep the surface attached while waiting for the first live frame.
-        val live = st.callUsesVideo && st.liveVideoActive
-        callLiveVideoView.visibility = when {
-            live -> View.VISIBLE
-            st.callUsesVideo -> View.INVISIBLE
-            else -> View.GONE
-        }
-        if (live && st.liveVideoWidth > 0 && st.liveVideoHeight > 0 &&
-            (st.liveVideoWidth != lastLiveVideoW || st.liveVideoHeight != lastLiveVideoH)) {
-            lastLiveVideoW = st.liveVideoWidth
-            lastLiveVideoH = st.liveVideoHeight
-            applyAspectFitMatrix(callLiveVideoView, lastLiveVideoW, lastLiveVideoH)
-        }
         val assets = st.avatarAssets
-        val clip = if (st.callUsesVideo) null else when (st.callPhase) {
+        val clip = when (st.callPhase) {
             CallPhase.CONNECTING, CallPhase.WAKING_VM -> assets.wakingClip ?: assets.idleClip
             CallPhase.THINKING -> assets.workingClip ?: assets.idleClip
             else -> assets.idleClip
         }
         showClip(callAvatarVideo, clip, assets)
-        val still = !live && loadedStillBitmap != null
+        val still = loadedStillBitmap != null
         if (still) callAvatarImage.setImageBitmap(loadedStillBitmap)
         callAvatarImage.visibility = if (still) View.VISIBLE else View.GONE
-        val visualize = !live && !still && clip == null
+        val visualize = !still && clip == null
         stageVisualizer.visibility = if (visualize) View.VISIBLE else View.GONE
         if (visualize) stageVisualizer.updateState(st.callPhase, st.micRms)
         applyCaptionScale(st.captionScalePercent)
@@ -9567,7 +9796,6 @@ class MainActivity : Activity() {
             }
         }
         sensitivityButtons.forEach { (level, button) -> button.selectSensitivity(level == st.wakeSensitivity) }
-        modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
         languageButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.englishUi) }
         sessionLimitButtons.forEach { (sec, button) -> button.selectOption(sec == st.sessionLimitSec) }
         // Slider sync: never fight the finger currently
@@ -9613,6 +9841,11 @@ class MainActivity : Activity() {
         ) {
             echoGuardSwitch.isChecked = st.echoGuardEnabled
         }
+        if (::echoExperimentSwitch.isInitialized &&
+            echoExperimentSwitch.isChecked != st.echoExperimentEnabled
+        ) {
+            echoExperimentSwitch.isChecked = st.echoExperimentEnabled
+        }
         detectionLogStatus.text = detectionLogSizeText(EchoMuseRuntime.detectionLogSizeBytes())
         if (boardSwitch.isChecked != st.boardEnabled) boardSwitch.isChecked = st.boardEnabled
         if (::menuAutoHideSwitch.isInitialized &&
@@ -9657,8 +9890,10 @@ class MainActivity : Activity() {
             } else {
                 View.GONE
             }
+        // layout89: count includes the main chat, so main
+        // only reads 1 and each saved destination adds one.
         destStatus.text = st.destLabel +
-            if (st.destEntryCount > 0) L10n.t("（${st.destEntryCount}件）", " (${st.destEntryCount})") else ""
+            L10n.t("（${st.destEntryCount + 1}件）", " (${st.destEntryCount + 1})")
         slideshowStatus.text = when {
             st.slideshowCount == 0 -> L10n.t("未登録", "Not registered")
             st.slideshowPinnedIndex >= 0 -> L10n.t("${st.slideshowCount}枚・固定中", "${st.slideshowCount} photos, pinned")

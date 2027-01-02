@@ -1,6 +1,5 @@
 package jp.nuits.echomuse.protocol
 
-import jp.nuits.echomuse.rtc.*
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.cert.*
@@ -123,14 +122,6 @@ private class Interop {
                 }
                 val vm = MuseApi.selectVm(vms, p.optString("preferred"))!!
                 result("vm_name" to vm.vmName, "session_id" to MuseApi.vmSessionId(vm).ifEmpty { JSONObject.NULL })
-            }
-            "rtc" -> {
-                val session = SrtpSession(p.bytes("key"))
-                val offer = RtcJoin.buildJoin("thread", "edge.example", 443, RtcJoin.ENDPOINT_TYPES.getValue("HATCH"), true)
-                val (packet, id) = RtcStun.bindingRequest("server:client", "password", 1234, 5678L)
-                result("rtp" to session.protectRtp(p.bytes("rtp")).b64(), "rtcp" to session.protectRtcp(p.bytes("rtcp")).b64(),
-                    "stun" to packet.b64(), "id" to id.b64(), "join" to offer.payload.b64(), "sid" to offer.clientSessionId,
-                    "transaction" to offer.transactionId, "key" to offer.srtpKey.b64())
             }
             "voice" -> {
                 val gate = ReplyGate()

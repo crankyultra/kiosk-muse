@@ -10,6 +10,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -21,7 +23,6 @@ import android.provider.CalendarContract
 import android.util.Base64
 import android.util.Log
 import org.json.JSONArray
-import android.view.Surface
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -125,14 +126,11 @@ import jp.nuits.muse.protocol.MuseApi
 import jp.nuits.muse.protocol.MuseVmEntry
 import jp.nuits.muse.protocol.NoiseHeader
 import jp.nuits.muse.protocol.Parameter
-import jp.nuits.muse.protocol.RealtimeVoiceCall
+import jp.nuits.echomuse.protocol.RealtimeVoiceCall
 import jp.nuits.muse.protocol.SavedPairing
 import jp.nuits.muse.protocol.ServerHosts
 import jp.nuits.muse.protocol.VoiceCallEvent
 import jp.nuits.muse.protocol.VoicePcmSource
-import jp.nuits.muse.rtc.RealtimeVideoCall
-import jp.nuits.muse.rtc.VideoCallEvent
-import jp.nuits.muse.video.AndroidH264SurfaceDecoder
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.muse.wakeword.PreRollFrameBuffer
 import jp.nuits.muse.wakeword.WakeSensitivity
@@ -231,6 +229,14 @@ data class EchoMuseUiState(
      *  feeds its own mic does not loop. Trade-off: the user
      *  cannot barge in while Muse talks. Persisted. */
     val echoGuardEnabled: Boolean = false,
+    /** layout89: echo experiment (settings toggle under
+     *  echo guard, default off). While on, ONLY during a
+     *  call the mic is reopened as VOICE_COMMUNICATION +
+     *  AEC (no noise suppressor) with MODE_IN_COMMUNICATION
+     *  + speakerphone routing, to test whether the platform
+     *  echo canceller enables barge-in on this device.
+     *  Standby / Hey Muse keep the normal record. */
+    val echoExperimentEnabled: Boolean = false,
     /** Countdown frame lead: show the frame from this many
      *  seconds before the silence hangup; 0 = never show it. */
     val countdownFrameLeadSec: Int = 5,
@@ -401,21 +407,7 @@ data class EchoMuseUiState(
     /** Last web setup outcome for the settings row / setup screen
      *  (保存されました etc.); empty while nothing has happened. */
     val webSetupStatusText: String = "",
-    /** The 音声/映像 setting: the call path for the main chat.
-     *  A call with a destination side chat selected ignores it
-     *  and always takes the video path (see callUsesVideo). */
-    val videoCallEnabled: Boolean = false,
-    /** The transport the current call actually uses, decided
-     *  once at call start by DestinationPolicy.useVideoCall and
-     *  reset when the call ends. The call screen renders from
-     *  this, not from the setting, so a destination call in
-     *  "audio" setting still shows as a video call. */
-    val callUsesVideo: Boolean = false,
     val avatarAssets: AvatarAssets = AvatarAssets(),
-    val liveVideoActive: Boolean = false,
-    val liveVideoWidth: Int = 0,
-    val liveVideoHeight: Int = 0,
-    val videoTransport: String = "",
     val errorSeverity: ErrorSeverity = ErrorSeverity.NONE,
     val errorMessage: String = "",
     val setupOverrideStep: Int? = null, // null = automatic, 1 = Token step, 2 = BLE Pairing step
@@ -656,27 +648,8 @@ object EchoMuseRuntime {
 
     @Volatile
     private var currentVoiceCall: RealtimeVoiceCall? = null
-    @Volatile
-    private var currentVideoCall: RealtimeVideoCall? = null
     private var avatarSyncJob: Job? = null
     private var avatarSyncLoopJob: Job? = null
-    private val h264Decoder = AndroidH264SurfaceDecoder(
-        onFirstFrameRendered = { w, h ->
-            Log.i(TAG, "First live H.264 character frame rendered (${w}x${h})")
-            _state.update { s ->
-                if (isCallActive && s.callPhase != CallPhase.IDLE) {
-                    s.copy(liveVideoActive = true, liveVideoWidth = w, liveVideoHeight = h)
-                } else s
-            }
-        },
-        onVideoSizeChanged = { w, h ->
-            _state.update { s ->
-                if (isCallActive && s.callPhase != CallPhase.IDLE) {
-                    s.copy(liveVideoWidth = w, liveVideoHeight = h)
-                } else s
-            }
-        },
-    )
     private val preRollBuffer = PreRollFrameBuffer()
     private val detectorResetRequested = AtomicBoolean(false)
 
@@ -702,7 +675,8 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
 - Status: 「キオスクのカメラどうなってる？」-> `camera.status` first, answer from real values, do not guess.
 - Remote settings: `camera.settings.update` with only changed fields (normal/remote/security_quality=最高/高/中/低, remote/security burst_count & interval_seconds, security_start_delay_minutes, security_alarm_enabled, security_sensitivity, security_cooldown_seconds, security_daily_limit). Confirm from returned values.
 - Night mode (夜間モード): 「夜間モードにして/切って」=`night.set` (enabled); auto on/off schedule = `night.schedule.update` (enabled, start_time/end_time "HH:MM"); 「夜間モードどうなってる？」=`night.status` first.
-- Mic (マイク): 「マイクオン/オフにして」=`mic.set` (enabled); 「マイクどうなってる？」=`mic.status` first. Hardware mute cannot be released remotely."""
+- Mic (マイク): 「マイクオン/オフにして」=`mic.set` (enabled); 「マイクどうなってる？」=`mic.status` first. Hardware mute cannot be released remotely.
+- Destination chat (宛先チャット): in a side chat, 「このチャットをキオスクの宛先にして」=`destination.set` with that chat's chat_id + label (select defaults true); empty chat_id = back to main. 「宛先どこ？」=`destination.status` first."""
 
     fun initialize(context: Context) {
         val ctx = context.applicationContext
@@ -787,6 +761,7 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
     private const val KEY_SILENCE_TIMEOUT_SEC = "silence_timeout_sec"
     private const val KEY_MIC_VOICE_THRESHOLD = "mic_voice_threshold"
     private const val KEY_ECHO_GUARD_ENABLED = "echo_guard_enabled"
+    private const val KEY_ECHO_EXPERIMENT_ENABLED = "echo_experiment_enabled"
     private const val KEY_PINNED_NOTICE = "pinned_notice"
     private const val KEY_PINNED_NOTICE_OWNER = "pinned_notice_owner"
     const val MIC_VOICE_THRESHOLD_MIN = 50
@@ -897,6 +872,7 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
         val camera = p.getBoolean(KEY_CAMERA_ENABLED, false)
         val photoReplySpeech = p.getBoolean(KEY_PHOTO_REPLY_SPEECH_ENABLED, true)
         val echoGuard = p.getBoolean(KEY_ECHO_GUARD_ENABLED, false)
+        val echoExperiment = p.getBoolean(KEY_ECHO_EXPERIMENT_ENABLED, false)
         val currentOwner = store?.loadPairing()?.pairingId ?: ""
         val savedNotice = if (currentOwner.isNotEmpty() &&
             p.getString(KEY_PINNED_NOTICE_OWNER, "") == currentOwner
@@ -983,7 +959,7 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
             CalendarFetchStatus.NOT_CONFIGURED
         }
         _state.update {
-            it.copy(sessionLimitSec = limit, silenceTimeoutSec = silenceTimeout, micVoiceThreshold = micThreshold, countdownFrameLeadSec = frameLead, countdownFrameWidthDp = frameWidth, countdownFrameColor = frameColor, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog, boardEnabled = board, nightScheduleEnabled = nightSchedule, nightStartMin = nightStart, nightEndMin = nightEnd, cameraEnabled = camera, photoReplySpeechEnabled = photoReplySpeech, echoGuardEnabled = echoGuard, englishUi = englishUi, pinnedNotice = if (it.pinnedNotice.isEmpty()) savedNotice else it.pinnedNotice, photoQuality = photoQuality, burstPhotoQuality = burstPhotoQuality,
+            it.copy(sessionLimitSec = limit, silenceTimeoutSec = silenceTimeout, micVoiceThreshold = micThreshold, countdownFrameLeadSec = frameLead, countdownFrameWidthDp = frameWidth, countdownFrameColor = frameColor, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog, boardEnabled = board, nightScheduleEnabled = nightSchedule, nightStartMin = nightStart, nightEndMin = nightEnd, cameraEnabled = camera, photoReplySpeechEnabled = photoReplySpeech, echoGuardEnabled = echoGuard, echoExperimentEnabled = echoExperiment, englishUi = englishUi, pinnedNotice = if (it.pinnedNotice.isEmpty()) savedNotice else it.pinnedNotice, photoQuality = photoQuality, burstPhotoQuality = burstPhotoQuality,
                 remotePhotoQuality = remotePhotoQuality, remoteBurstCount = remoteBurstCount,
                 remoteBurstIntervalTenths = remoteBurstInterval, burstCount = burstCount,
                 burstIntervalTenths = burstInterval, securityStartDelayMin = securityDelay,
@@ -1073,17 +1049,6 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
         if (_state.value.calendarSource != CalendarSource.ICS) {
             launchCalendarRefresh()
         }
-    }
-
-    fun attachVideoSurface(surface: Surface?) {
-        h264Decoder.attachSurface(surface)
-        if (surface != null) {
-            currentVideoCall?.requestKeyframe()
-        }
-    }
-
-    fun toggleVideoCallMode() {
-        _state.update { it.copy(videoCallEnabled = !it.videoCallEnabled) }
     }
 
     internal fun attachStoreForTest(
@@ -1406,11 +1371,11 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
     // treatment as the ICS addresses — never in code, logs, or
     // this repository), together with a display label the user
     // picks, and the standby screen shows that label. The ID is
-    // handed to the SDK at call start as RealtimeVideoCall's
-    // threadId; because the v0.1.0 audio call cannot carry one,
-    // a call with a destination selected always takes the video
-    // path (DestinationPolicy.useVideoCall). Unset selection =
-    // the main chat, whose calls follow the 音声/映像 setting.
+    // handed at call start as threadId: the local voice call
+    // puts it on the hatch.voice.call.start record as thread_id
+    // (layout90). Calls are audio-only (layout92), so captions
+    // show for main and destination chats alike. Unset
+    // selection = the main chat.
 
     private fun loadDestination(): Pair<List<ChatDestination>, String?> =
         DestinationPolicy.parse(prefs()?.getString(KEY_DESTINATION, null))
@@ -1453,14 +1418,65 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
      * stored. Every surface (settings dialog, web page, adb)
      * funnels through here.
      */
-    fun setDestination(rawId: String, rawLabel: String): Boolean {
+    fun setDestination(rawId: String, rawLabel: String): Boolean =
+        registerDestination(rawId, rawLabel, select = true)
+
+    /** layout88: register (or update) a destination entry,
+     *  optionally selecting it. Backs the destination.set
+     *  device command, so Muse in a side chat can register
+     *  that very chat as the kiosk destination. The ID is
+     *  validated and stored on-device only; it is never
+     *  logged (count only, like every destination diag). */
+    fun registerDestination(
+        rawId: String,
+        rawLabel: String,
+        select: Boolean,
+    ): Boolean {
         val id = DestinationPolicy.validateId(rawId) ?: return false
         val label = DestinationPolicy.cleanLabel(rawLabel) ?: return false
-        val (entries, _) = loadDestination()
+        val (entries, selectedId) = loadDestination()
         val next = entries.filter { it.id != id } + ChatDestination(id, label)
-        persistDestination(next, id)
+        persistDestination(next, if (select) id else selectedId)
         diagLog("Diag: Destination saved (entries=" + next.size + ")")
         return true
+    }
+
+    /** layout88: destination.set handler. Empty chat_id
+     *  selects the main chat again (entries are kept).
+     *  Returns the entry count and the current destination
+     *  label -- never any chat ID. */
+    private fun destinationSetCommand(params: JSONObject): JSONObject {
+        val chatId = params.optString("chat_id", "").trim()
+        if (chatId.isEmpty()) {
+            clearDestination()
+            return destinationStatusJson()
+        }
+        val label = params.optString("label", "")
+        val select = params.optBoolean("select", true)
+        if (!registerDestination(chatId, label, select)) {
+            throw CommandFailure(
+                "invalid_destination",
+                "chat_id / label を確認してください（IDは空白なし・128文字まで、名前は40文字まで）",
+            )
+        }
+        return destinationStatusJson()
+    }
+
+    /** layout88: destination.status -- current destination
+     *  label and saved-entry count only; IDs never leave
+     *  the device. */
+    private fun destinationStatusJson(): JSONObject {
+        val (entries, selectedId) = loadDestination()
+        val selected = entries.firstOrNull { it.id == selectedId }
+        return JSONObject()
+            .put("destination", DestinationPolicy.displayLabel(selected))
+            .put("is_main", selected == null)
+            .put("entry_count", entries.size)
+            .put("destination_count", entries.size + 1)
+            .put(
+                "labels",
+                org.json.JSONArray(entries.map { it.label }),
+            )
     }
 
     /** Creates a destination with a fresh app-generated ID and
@@ -2270,6 +2286,17 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
         diagLog("Diag: echoGuardEnabled -> " + enabled)
     }
 
+    /** layout89: echo experiment toggle (settings, under
+     *  echo guard). Takes effect on the next call (or
+     *  immediately if toggled mid-call: the audio loop
+     *  swaps the record at the next frame). */
+    fun setEchoExperimentEnabled(enabled: Boolean) {
+        if (_state.value.echoExperimentEnabled == enabled) return
+        _state.update { it.copy(echoExperimentEnabled = enabled) }
+        prefs()?.edit()?.putBoolean(KEY_ECHO_EXPERIMENT_ENABLED, enabled)?.apply()
+        diagLog("Diag: echoExperimentEnabled -> " + enabled)
+    }
+
     fun toggleSoftwareMicMuted() {
         setSoftwareMicMuted(!_state.value.softwareMicMuted)
     }
@@ -2580,13 +2607,13 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
         0L
     }
 
-    private fun recordCallStart(source: String, callVideo: Boolean) {
+    private fun recordCallStart(source: String) {
         callLogStartMs = System.currentTimeMillis()
         appendDetectionLog(
             DetectionLogPolicy.callStartLine(
                 callLogStartMs,
                 source,
-                if (callVideo) "video" else "audio",
+                "audio",
                 wakeSensitivityLabel(),
             ),
         )
@@ -4649,16 +4676,6 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
         wakeDisplayAndBringToFront()
         EarconPlayer.playWakeChime()
 
-        // The transport for this call, decided once here: a
-        // selected destination forces the video path (the only
-        // one that can carry the thread ID in SDK v0.1.0); the
-        // main chat follows the 音声/映像 setting. Kept in the
-        // state as callUsesVideo so the call screen renders the
-        // path actually used. The destination ID itself is
-        // never logged — only that one is set.
-        val destSelected = selectedDestination() != null
-        val callVideo = DestinationPolicy.useVideoCall(destSelected, _state.value.videoCallEnabled)
-
         _state.update { s ->
             if (isCallGenActive(callGen)) {
                 s.copy(
@@ -4668,9 +4685,6 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                     hangupDeadlineElapsedMs = 0L,
                     callEndsAtElapsedMs = SystemClock.elapsedRealtime() + s.sessionLimitSec * 1000L,
                     transcriptText = "",
-                    callUsesVideo = callVideo,
-                    liveVideoActive = false,
-                    videoTransport = "",
                     errorSeverity = ErrorSeverity.NONE,
                     errorMessage = "",
                 )
@@ -4678,17 +4692,14 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
         }
         diagLog("Diag: Call start sessionLimitSec=" + _state.value.sessionLimitSec)
         diagLog(
-            "Diag: Call path: " + when {
-                callVideo && destSelected -> "video (destination set; the video path carries the thread_id)"
-                callVideo -> "video (main chat, video setting)"
-                else -> "audio (main chat, audio setting)"
-            },
+            "Diag: Call path: audio (" +
+                if (selectedDestination() != null) "destination set)" else "main chat)",
         )
         lastCallVoiceMs = SystemClock.elapsedRealtime()
         lastCallBusyMs = lastCallVoiceMs
         userSpeechStartedMs = 0L
         lastReplyWasQuestion = false
-        recordCallStart(source, callVideo)
+        recordCallStart(source)
         if (source == "wake") {
             // False-accept watchdog (wake-started calls
             // only): once the call connects, if the mic never
@@ -4749,6 +4760,7 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
             var voiceLinkStop: CompletableDeferred<Unit>? = null
             val callStartMs = SystemClock.elapsedRealtime()
             var finishedReason: String? = null
+            var readyReceived = false
             try {
                 val ownerKey = pairing.pairingId
                 val apiRoot = ServerHosts.apiRoot(pairing.apiUrlV2)
@@ -5138,16 +5150,23 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                 }
                 var activeRespId: String? = null
                 val transcriptBuilder = StringBuilder()
-                var readyReceived = false
 
                 fun buildCall(session: LinkSession, usedPrewarmed: Boolean): RealtimeVoiceCall =
                     RealtimeVoiceCall(
                         session = session,
                         deviceId = pairing.nodeId,
                         screen = true,
-                        halfDuplex = true,
+                        // layout94: half-duplex gate follows
+                        // echo guard live. Off = full-duplex
+                        // barge-in, on = gated + silenced.
+                        halfDuplex = { _state.value.echoGuardEnabled },
                         silenceTimer = silenceTimer,
                         overallTimeoutSec = _state.value.sessionLimitSec.toDouble(),
+                        // Destination side chat (layout90): the
+                        // local voice call sends this as thread_id
+                        // on the start record. Null = main chat,
+                        // nothing sent. Never logged.
+                        threadId = selectedDestination()?.id,
                         onRemoteCleanupFailed = { failedCallId, bodyBytes ->
                             enqueuePendingEndCall(ownerKey, failedCallId, bodyBytes)
                         },
@@ -5247,91 +5266,22 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                         },
                     )
 
-                val useVideoCall = callVideo
-                h264Decoder.resetSession()
-
                 suspend fun runOnSession(session: LinkSession, usedPrewarmed: Boolean) {
                     if (!isCallGenActive(callGen)) return
-                    if (useVideoCall) {
-                        val vcall = RealtimeVideoCall(
-                            session = session,
-                            deviceId = pairing.nodeId,
-                            videoSink = h264Decoder,
-                            // Destination side chat: the SDK's
-                            // video call carries the thread ID
-                            // into the join (see docs/
-                            // destination-chat.md). The ID value
-                            // itself is never logged.
-                            threadId = selectedDestination()?.id,
-                            halfDuplex = true,
-                            silenceTimer = silenceTimer,
-                            overallTimeoutSec = _state.value.sessionLimitSec.toDouble(),
-                            onRemoteCleanupFailed = { failedCallId, bodyBytes ->
-                                enqueuePendingEndCall(ownerKey, failedCallId, bodyBytes)
-                            },
-                            onEvent = { ev ->
-                                if (!isCallGenActive(callGen)) return@RealtimeVideoCall
-                                when (ev) {
-                                    is VideoCallEvent.Connected -> {
-                                        readyReceived = true
-                                        val elapsed = SystemClock.elapsedRealtime() - callStartMs
-                                        Log.i(TAG, "VideoCall READY in ${elapsed}ms via ${ev.transport} (prewarmed=$usedPrewarmed)")
-                                        preRollBuffer.muteUntil(SystemClock.elapsedRealtime() + READY_CHIME_MUTE_MS)
-                                        EarconPlayer.playReadyChime()
-                                        _state.update { s ->
-                                            if (isCallGenActive(callGen) && s.callPhase != CallPhase.IDLE) {
-                                                s.copy(callPhase = CallPhase.LISTENING, videoTransport = ev.transport)
-                                            } else s
-                                        }
-                                    }
-                                    is VideoCallEvent.VideoFrame -> {
-                                        _state.update { s ->
-                                            if (isCallGenActive(callGen) &&
-                                                s.callPhase != CallPhase.IDLE &&
-                                                (s.liveVideoWidth != ev.width || s.liveVideoHeight != ev.height)
-                                            ) {
-                                                s.copy(liveVideoWidth = ev.width, liveVideoHeight = ev.height)
-                                            } else s
-                                        }
-                                    }
-                                    is VideoCallEvent.AudioLevel -> {
-                                        _state.update { s ->
-                                            if (!isCallGenActive(callGen) || s.callPhase == CallPhase.IDLE) s
-                                            else {
-                                                if (ev.speaking) {
-                                                lastCallBusyMs = SystemClock.elapsedRealtime()
-                                            }
-                                            val nextPhase = if (ev.speaking) CallPhase.SPEAKING else CallPhase.LISTENING
-                                                s.copy(micRms = ev.micRms, callPhase = nextPhase)
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                        )
-                        synchronized(callLock) {
-                            if (!isCallGenActive(callGen)) return
-                            currentVideoCall = vcall
-                        }
-                        val reason = vcall.run(pcmSource, track!!)
-                        finishedReason = reason
-                        Log.i(TAG, "Call finished: $reason")
-                    } else {
-                        val vcall = buildCall(session, usedPrewarmed)
-                        synchronized(callLock) {
-                            if (!isCallGenActive(callGen)) return
-                            currentVoiceCall = vcall
-                        }
-                        val reason = vcall.run(pcmSource, track!!)
-                        finishedReason = reason
-                        Log.i(TAG, "Call finished: $reason")
+                    val vcall = buildCall(session, usedPrewarmed)
+                    synchronized(callLock) {
+                        if (!isCallGenActive(callGen)) return
+                        currentVoiceCall = vcall
                     }
+                    val reason = vcall.run(pcmSource, track!!)
+                    finishedReason = reason
+                    Log.i(TAG, "Call finished: $reason")
                 }
 
                 val prewarmed = takePrewarmedVoiceLink(ownerKey)
                 if (prewarmed != null) {
                     voiceLinkStop = prewarmed.stopSignal
-                    Log.i(TAG, "startVoiceCall: fast-path prewarmed Noise session (${SystemClock.elapsedRealtime() - callStartMs}ms, video=$useVideoCall)")
+                    Log.i(TAG, "startVoiceCall: fast-path prewarmed Noise session (${SystemClock.elapsedRealtime() - callStartMs}ms, audio)")
                     try {
                         runOnSession(prewarmed.session, usedPrewarmed = true)
                     } catch (e: CancellationException) {
@@ -5342,7 +5292,6 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                         synchronized(callLock) {
                             if (isCallGenActive(callGen)) {
                                 currentVoiceCall = null
-                                currentVideoCall = null
                             }
                         }
                         voiceLinkStop?.complete(Unit)
@@ -5355,7 +5304,7 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                 } else {
                     val fresh = openFreshVoiceSession(allowCache = true) ?: return@launch
                     voiceLinkStop = fresh.second
-                    Log.i(TAG, "startVoiceCall: fresh Noise transport ready in ${SystemClock.elapsedRealtime() - callStartMs}ms (video=$useVideoCall)")
+                    Log.i(TAG, "startVoiceCall: fresh Noise transport ready in ${SystemClock.elapsedRealtime() - callStartMs}ms (audio)")
                     runOnSession(fresh.first, usedPrewarmed = false)
                 }
             } catch (_: CancellationException) {
@@ -5377,7 +5326,6 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                         activeCallOwnerKey = ""
                         activeCallJob = null
                         currentVoiceCall = null
-                        currentVideoCall = null
                         activeCallTrack = null
                     }
                 }
@@ -5387,7 +5335,6 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                 } catch (_: Exception) {
                 }
                 if (endedAsActiveCall) {
-                    h264Decoder.resetSession()
                     preRollBuffer.reset()
                     detectorResetRequested.set(true)
                     EarconPlayer.playEndChime()
@@ -5399,9 +5346,6 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                             hangupDeadlineElapsedMs = 0L,
                             callEndsAtElapsedMs = 0L,
                             micRms = 0,
-                            callUsesVideo = false,
-                            liveVideoActive = false,
-                            videoTransport = "",
                             postHangupGuardUntilElapsedMs = SystemClock.elapsedRealtime() + POST_HANGUP_GUARD_MS,
                         )
                     }
@@ -5472,13 +5416,10 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
     }
 
     fun bargeInCall() {
-        val voice = currentVoiceCall
-        val video = currentVideoCall
-        if (voice == null && video == null) return
+        val voice = currentVoiceCall ?: return
         scope.launch {
             try {
-                voice?.bargeIn()
-                video?.bargeIn()
+                voice.bargeIn()
             } catch (_: Exception) {
             }
         }
@@ -5504,11 +5445,11 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
         }
     }
 
+
     fun hangupCall(reason: String = "user_hangup") {
         diagLog("Diag: hangupCall reason=" + reason)
         var jobToCancel: Job? = null
         var voiceToStop: RealtimeVoiceCall? = null
-        var videoToStop: RealtimeVideoCall? = null
         var trackToRelease: AndroidPcm24kTrack? = null
         var wasActive = false
         val guardUntil = SystemClock.elapsedRealtime() + POST_HANGUP_GUARD_MS
@@ -5522,8 +5463,6 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                 activeCallJob = null
                 voiceToStop = currentVoiceCall
                 currentVoiceCall = null
-                videoToStop = currentVideoCall
-                currentVideoCall = null
                 trackToRelease = activeCallTrack
                 activeCallTrack = null
             }
@@ -5531,8 +5470,6 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
 
         preRollBuffer.reset()
         detectorResetRequested.set(true)
-        h264Decoder.resetSession()
-
         _state.update {
             it.copy(
                 callPhase = CallPhase.IDLE,
@@ -5541,9 +5478,6 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
                 hangupDeadlineElapsedMs = 0L,
                 callEndsAtElapsedMs = 0L,
                 micRms = 0,
-                callUsesVideo = false,
-                liveVideoActive = false,
-                videoTransport = "",
                 postHangupGuardUntilElapsedMs = guardUntil,
             )
         }
@@ -5566,7 +5500,6 @@ Bedside/desk smart display running Kiosk Muse on LineageOS 18.1, 960x480 touchsc
             }
         }
         voiceToStop?.requestHangup(reason)
-        videoToStop?.requestHangup(reason)
         jobToCancel?.cancel()
 
         if (wasActive && _state.value.isPaired && _state.value.linkConnected) {
@@ -6898,7 +6831,8 @@ Android smartphone running Kiosk Muse as a standby voice terminal.
 - Status: 「キオスクのカメラどうなってる？」-> `camera.status` first, answer from real values, do not guess.
 - Remote settings: `camera.settings.update` with only changed fields (normal/remote/security_quality=最高/高/中/低, remote/security burst_count & interval_seconds, security_start_delay_minutes, security_alarm_enabled, security_sensitivity, security_cooldown_seconds, security_daily_limit). Confirm from returned values.
 - Night mode (夜間モード): 「夜間モードにして/切って」=`night.set` (enabled); auto on/off schedule = `night.schedule.update` (enabled, start_time/end_time "HH:MM"); 「夜間モードどうなってる？」=`night.status` first.
-- Mic (マイク): 「マイクオン/オフにして」=`mic.set` (enabled); 「マイクどうなってる？」=`mic.status` first. Hardware mute cannot be released remotely."""
+- Mic (マイク): 「マイクオン/オフにして」=`mic.set` (enabled); 「マイクどうなってる？」=`mic.status` first. Hardware mute cannot be released remotely.
+- Destination chat (宛先チャット): in a side chat, 「このチャットをキオスクの宛先にして」=`destination.set` with that chat's chat_id + label (select defaults true); empty chat_id = back to main. 「宛先どこ？」=`destination.status` first."""
         }
 
     internal fun truncateGuideUtf8(guide: String, maxBytes: Int): String {
@@ -7086,6 +7020,21 @@ Android smartphone running Kiosk Muse as a standby voice terminal.
                 timeoutMs = 15_000L,
             ) { _ -> guarded("mic.status") { micStatusJson() } },
             Command(
+                name = "destination.set",
+                description = "Register a chat as this kiosk's destination (宛先チャット登録) and select it, so voice calls, photos and security bursts from this device go to that chat. Invoke when the user asks in a side chat 「このチャットをキオスクの宛先にして」: pass THAT chat's own chat_id and its name as label. Also invoke with an empty chat_id to switch back to the main chat (「宛先をメインに戻して」); saved entries are kept. select=false registers without switching. Returns the current destination label, saved-entry count (entry_count) and destination_count (saved entries plus the main chat, matching the on-device count); chat IDs are stored on-device only and never returned.",
+                optional = mapOf(
+                    "chat_id" to Parameter(JsonType.STRING, "ID of the chat to register (the current side chat's ID when asked there). Empty = back to the main chat."),
+                    "label" to Parameter(JsonType.STRING, "Display name for the destination, e.g. the side chat's title (max 40 chars). Required with chat_id."),
+                    "select" to Parameter(JsonType.BOOLEAN, "Select it as the current destination (default true)."),
+                ),
+                timeoutMs = 15_000L,
+            ) { params -> guarded("destination.set") { destinationSetCommand(params) } },
+            Command(
+                name = "destination.status",
+                description = "Report the kiosk's current destination chat label (宛先チャット), whether it is the main chat, the saved-entry count and saved labels. Invoke when asked 「キオスクの宛先どこになってる？」. Chat IDs are never returned.",
+                timeoutMs = 15_000L,
+            ) { _ -> guarded("destination.status") { destinationStatusJson() } },
+            Command(
                 name = "speech.say",
                 description = "FALLBACK only: read text aloud with on-device Japanese TTS. For a camera.snapshot photo reply, first choice is your own Muse voice: check camera.status photo_reply_speech_enabled, synthesize Japanese MP3 at speed 100 in your own speaking voice (default; never specify another voice such as Aria), play via sound.play (<=512KiB, <=30s). Use speech.say only if synthesis/playback fails. Never for security-burst (防犯連写) or camera.remote (遠隔撮影) replies. Returns spoken=false when setting is off or no Japanese TTS; then chat reply alone is fine.",
                 required = mapOf(
@@ -7212,9 +7161,102 @@ Android smartphone running Kiosk Muse as a standby voice terminal.
                 try {
                     val sensitivity = _state.value.wakeSensitivity
                     detector = WakeWordDetector(sensitivity)
-                    record = AndroidMic24kCapture().openRecord()
+                    val capture = AndroidMic24kCapture()
+                    record = capture.openRecord()
                     record.startRecording()
-                    diagLog("Diag: AudioLoop start sensitivity=" + sensitivity)
+                    diagLog(
+                        "Diag: AudioLoop start sensitivity=" + sensitivity +
+                            " " + capture.aecStatus,
+                    )
+
+                    // layout89 echo experiment state for this
+                    // loop run. experimentActive = the record
+                    // currently open is the experiment one.
+                    var experimentActive = false
+                    var experimentFailedForCall = false
+                    var savedAudioMode: Int? = null
+                    var savedSpeakerphone: Boolean? = null
+                    var savedCommDeviceId: Int? = null
+                    fun audioManager(): AudioManager? =
+                        appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    fun applyExperimentRouting() {
+                        val am = audioManager() ?: return
+                        try {
+                            if (savedAudioMode == null) savedAudioMode = am.mode
+                            am.mode = AudioManager.MODE_IN_COMMUNICATION
+                        } catch (_: Exception) {}
+                        try {
+                            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                                if (savedCommDeviceId == null) {
+                                    savedCommDeviceId = am.communicationDevice?.id ?: -1
+                                }
+                                val speaker = am.availableCommunicationDevices
+                                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                                if (speaker != null) am.setCommunicationDevice(speaker)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                if (savedSpeakerphone == null) savedSpeakerphone = am.isSpeakerphoneOn
+                                @Suppress("DEPRECATION")
+                                am.isSpeakerphoneOn = true
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    fun restoreRouting() {
+                        val am = audioManager() ?: return
+                        try {
+                            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                                val prevId = savedCommDeviceId
+                                if (prevId != null && prevId >= 0) {
+                                    val prev = am.availableCommunicationDevices
+                                        .firstOrNull { it.id == prevId }
+                                    if (prev != null) am.setCommunicationDevice(prev)
+                                    else am.clearCommunicationDevice()
+                                } else if (prevId != null) {
+                                    am.clearCommunicationDevice()
+                                }
+                            } else {
+                                @Suppress("DEPRECATION")
+                                savedSpeakerphone?.let { am.isSpeakerphoneOn = it }
+                            }
+                        } catch (_: Exception) {}
+                        try {
+                            savedAudioMode?.let { am.mode = it }
+                        } catch (_: Exception) {}
+                        savedAudioMode = null
+                        savedSpeakerphone = null
+                        savedCommDeviceId = null
+                    }
+                    fun swapRecord(experiment: Boolean): Boolean {
+                        // Returns true when the requested record
+                        // is open and recording. On experiment
+                        // failure the normal record is reopened
+                        // so the call never loses its mic.
+                        val old = record
+                        record = null
+                        try { old?.stop() } catch (_: Exception) {}
+                        try { old?.release() } catch (_: Exception) {}
+                        if (!experiment) capture.releaseEffects()
+                        return try {
+                            val rec = if (experiment) capture.openExperimentRecord()
+                                else capture.openRecord()
+                            rec.startRecording()
+                            record = rec
+                            true
+                        } catch (e: Exception) {
+                            diagLog("Diag: echoExperiment record open failed experiment=" +
+                                experiment + " err=" + e.message)
+                            if (experiment) {
+                                try {
+                                    val rec = capture.openRecord()
+                                    rec.startRecording()
+                                    record = rec
+                                } catch (e2: Exception) {
+                                    diagLog("Diag: echoExperiment fallback open failed err=" + e2.message)
+                                }
+                            }
+                            false
+                        }
+                    }
 
                     val frameShorts = ShortArray(RealtimeVoiceCall.FRAME_SAMPLES) // 960 samples @ 24 kHz = 40 ms
                     var zeroFrames = 0
@@ -7224,10 +7266,40 @@ Android smartphone running Kiosk Muse as a standby voice terminal.
                     var diagMaxRms = 0.0
 
                     while (isActive && _state.value.hasMicPermission) {
+                        // layout89: swap to/from the experiment
+                        // record at call boundaries only. The
+                        // standby record (Hey Muse) is never
+                        // the experiment one.
+                        val wantExperiment = isCallActive &&
+                            _state.value.echoExperimentEnabled &&
+                            !experimentFailedForCall
+                        if (!isCallActive) experimentFailedForCall = false
+                        if (wantExperiment && !experimentActive) {
+                            applyExperimentRouting()
+                            if (swapRecord(experiment = true)) {
+                                experimentActive = true
+                                diagLog("Diag: echoExperiment ON (call) " + capture.aecStatus)
+                            } else {
+                                experimentFailedForCall = true
+                                restoreRouting()
+                                diagLog("Diag: echoExperiment failed; normal record kept for this call")
+                            }
+                        } else if (!wantExperiment && experimentActive) {
+                            swapRecord(experiment = false)
+                            experimentActive = false
+                            restoreRouting()
+                            diagLog("Diag: echoExperiment OFF; normal record restored " + capture.aecStatus)
+                        }
+                        val recNow = record
+                        if (recNow == null) {
+                            // Mic could not be reopened; let the
+                            // outer loop restart capture.
+                            throw IllegalStateException("AudioRecord unavailable after swap")
+                        }
                         var readTotal = 0
                         var readErr = 0
                         while (readTotal < frameShorts.size && isActive) {
-                            val n = record.read(frameShorts, readTotal, frameShorts.size - readTotal)
+                            val n = recNow.read(frameShorts, readTotal, frameShorts.size - readTotal)
                             if (n < 0) {
                                 readErr = n
                                 break
@@ -7427,6 +7499,23 @@ Android smartphone running Kiosk Muse as a standby voice terminal.
                     }
                     try {
                         detector?.close()
+                    } catch (_: Exception) {
+                    }
+                    // layout89: never leave communication
+                    // mode / speakerphone routing behind.
+                    try {
+                        val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                        if (am != null && am.mode == AudioManager.MODE_IN_COMMUNICATION &&
+                            _state.value.echoExperimentEnabled
+                        ) {
+                            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                                try { am.clearCommunicationDevice() } catch (_: Exception) {}
+                            } else {
+                                @Suppress("DEPRECATION")
+                                try { am.isSpeakerphoneOn = false } catch (_: Exception) {}
+                            }
+                            am.mode = AudioManager.MODE_NORMAL
+                        }
                     } catch (_: Exception) {
                     }
                 }

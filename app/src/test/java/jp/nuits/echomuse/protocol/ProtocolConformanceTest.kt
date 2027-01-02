@@ -7,30 +7,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
-import jp.nuits.echomuse.rtc.H264Depacketizer
-import jp.nuits.echomuse.rtc.JoinAnswer
-import jp.nuits.echomuse.rtc.Pcm24To48Upsampler
-import jp.nuits.echomuse.rtc.Pcm48To24Downsampler
-import jp.nuits.echomuse.rtc.RtcJoin
-import jp.nuits.echomuse.rtc.RtcMediaSession
-import jp.nuits.echomuse.rtc.RtcStun
-import jp.nuits.echomuse.rtc.RtpCodec
-import jp.nuits.echomuse.rtc.SrtpException
-import jp.nuits.echomuse.rtc.SrtpSession
 import jp.nuits.echomuse.wakeword.PreRollFrameBuffer
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.runBlocking
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.file.Files
 import java.security.MessageDigest
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 
 class ProtocolConformanceTest {
 
@@ -281,102 +261,6 @@ class ProtocolConformanceTest {
     }
 
     @Test
-    fun srtpMatchesRfc3711AndLibsrtpKnownVectors() {
-        // RFC 3711 B.3 key derivation test vectors
-        val mk = hexToBytes("E1F97A0D3E018BE0D64FA32C06DE4139")
-        val ms = hexToBytes("0EC675AD498AFEEBB6960B3AABE6")
-        assertEquals(
-            "C61E7A93744F39EE10734AFE3FF7A087",
-            SrtpSession.deriveKey(mk, ms, 0, 16).joinToString("") { "%02X".format(it.toInt() and 0xFF) },
-        )
-        assertEquals(
-            "30CBBC08863D8C85D49DB34A9AE1",
-            SrtpSession.deriveKey(mk, ms, 2, 14).joinToString("") { "%02X".format(it.toInt() and 0xFF) },
-        )
-
-        // Exact libsrtp known-answer vectors from muse-gadget-sdk test_rtc_srtp.py
-        val key30 = ByteArray(30) { it.toByte() }
-        val rtpPkt = RtpCodec.buildRtp(111, 4660, 960L * 7L, 100L, "opus-payload-0123456789".toByteArray(Charsets.US_ASCII))
-        val expectedProtected = hexToBytes("806f123400001a40000000649c5fa8537a5563ed445b2da0c83e0b8d1fa94d9f7f3e264882c67696106f276ab8")
-        assertArrayEquals(expectedProtected, SrtpSession(key30).protectRtp(rtpPkt))
-        assertArrayEquals(rtpPkt, SrtpSession(key30).unprotectRtp(expectedProtected))
-
-        val pli = RtpCodec.buildPli(101L, 201L)
-        val expectedPli = hexToBytes("81ce000200000065270b4d4180000001179c9c93e63b478aa918")
-        assertArrayEquals(expectedPli, SrtpSession(key30).protectRtcp(pli))
-        assertArrayEquals(pli, SrtpSession(key30).unprotectRtcp(expectedPli))
-
-        // Replay & tamper rejection
-        val rx = SrtpSession(key30)
-        rx.unprotectRtp(expectedProtected)
-        try {
-            rx.unprotectRtp(expectedProtected)
-            fail("Expected replay rejection")
-        } catch (_: SrtpException) {
-        }
-        val tampered = expectedProtected.copyOf()
-        tampered[20] = (tampered[20].toInt() xor 1).toByte()
-        try {
-            SrtpSession(key30).unprotectRtp(tampered)
-            fail("Expected tamper rejection")
-        } catch (_: SrtpException) {
-        }
-    }
-
-    @Test
-    fun rtcJoinAndStunAndH264DepacketizerWork() {
-        val offer = RtcJoin.buildJoin(
-            threadId = "thread-123",
-            edgeHost = "edge.example.com",
-            edgePort = 3478,
-            vipType = RtcJoin.ENDPOINT_TYPES.getValue("HATCH"),
-            video = true,
-        )
-        assertTrue(offer.payload.isNotEmpty())
-        assertEquals(30, offer.srtpKey.size)
-        assertEquals(4, offer.clientUfrag.length)
-        assertEquals(16, offer.serverUfrag.length)
-
-        // STUN Binding Request + simulated authenticated Binding Success response
-        val pwd = offer.serverPwd
-        val (req, txid) = RtcStun.bindingRequest("${offer.serverUfrag}:${offer.clientUfrag}", pwd, 0x6EFFFF00, 12345L, nominate = true)
-        assertTrue(RtcStun.isStun(req))
-
-        val respHdr = ByteBuffer.allocate(20).order(ByteOrder.BIG_ENDIAN)
-            .putShort(RtcStun.BINDING_SUCCESS.toShort())
-            .putShort(24)
-            .putInt(RtcStun.MAGIC)
-            .put(txid)
-            .array()
-        val mac = Mac.getInstance("HmacSHA1").apply {
-            init(SecretKeySpec(pwd.toByteArray(Charsets.UTF_8), "HmacSHA1"))
-        }.doFinal(respHdr)
-        val resp = respHdr + byteArrayOf(0x00, 0x08, 0x00, 0x14) + mac
-        assertTrue(RtcStun.parseResponse(resp, txid, pwd))
-        assertFalse(RtcStun.parseResponse(resp, txid, "wrong-password"))
-
-        // H.264 FU-A IDR depacketization
-        val depack = H264Depacketizer()
-        assertTrue(depack.needsKeyframe)
-        val fuStart = byteArrayOf(0x7C, 0x85.toByte(), 0x11, 0x22)
-        val fuEnd = byteArrayOf(0x7C, 0x45, 0x33, 0x44)
-        val p1 = RtpCodec.parseRtp(RtpCodec.buildRtp(127, 10, 90000L, 201L, fuStart, marker = false))
-        val p2 = RtpCodec.parseRtp(RtpCodec.buildRtp(127, 11, 90000L, 201L, fuEnd, marker = true))
-        assertEquals(null, depack.push(p1))
-        val unit = depack.push(p2)
-        assertNotNull(unit)
-        assertFalse(depack.needsKeyframe)
-        assertArrayEquals(byteArrayOf(0, 0, 0, 1, 0x65, 0x11, 0x22, 0x33, 0x44), unit)
-
-        // 24k <-> 48k audio resampler roundtrip shape
-        val pcm24 = ByteArray(1920)
-        val up = Pcm24To48Upsampler().feed(pcm24)
-        assertEquals(3840, up.size)
-        val down = Pcm48To24Downsampler().feed(up)
-        assertEquals(1920, down.size)
-    }
-
-    @Test
     fun preRollFrameBufferDiscardsWakeWordAndChimeBleedAndBoundsOverflow() {
         val buf = PreRollFrameBuffer(maxPreRollFrames = 5, maxStartupFrames = 4)
         // Push "Hey Muse" wake-word frames while in standby
@@ -406,69 +290,6 @@ class ProtocolConformanceTest {
         // Hangup reset immediately stops delivering frames
         buf.reset()
         assertNull(buf.pollTriggeredFrame())
-    }
-
-    @Test
-    fun rtcpByeDetectionHandlesSingleAndCompoundPackets() {
-        // Minimal RTCP Receiver Report (PT=201, length=1 -> 8 bytes)
-        val rr = byteArrayOf(0x80.toByte(), 201.toByte(), 0x00, 0x01, 0x00, 0x00, 0x00, 0xC8.toByte())
-        assertFalse(RtpCodec.containsRtcpBye(rr))
-
-        // RTCP BYE (PT=203, SC=1, length=1 -> 8 bytes)
-        val bye = byteArrayOf(0x81.toByte(), 203.toByte(), 0x00, 0x01, 0x00, 0x00, 0x00, 0xC8.toByte())
-        assertTrue(RtpCodec.containsRtcpBye(bye))
-
-        // Compound RR + BYE protected & unprotected over SRTCP
-        val key30 = ByteArray(30) { (it + 3).toByte() }
-        val protectedCompound = SrtpSession(key30).protectRtcp(rr + bye)
-        assertTrue(RtpCodec.isRtcp(protectedCompound))
-        val plainCompound = SrtpSession(key30).unprotectRtcp(protectedCompound)
-        assertTrue(RtpCodec.containsRtcpBye(plainCompound))
-    }
-
-    @Test
-    fun rtcMediaSessionConnectPropagatesCancellationWithoutWrappingAsIoException() = runBlocking {
-        val offer = RtcJoin.buildJoin(
-            threadId = null,
-            edgeHost = "127.0.0.1",
-            edgePort = 65530,
-            vipType = RtcJoin.ENDPOINT_TYPES.getValue("HATCH"),
-            video = true,
-        )
-        val answer = JoinAnswer(
-            serverUfrag = offer.serverUfrag,
-            status = 200,
-            ipv4 = "127.0.0.1",
-            ipv6 = "",
-        )
-        val session = RtcMediaSession(
-            offer = offer,
-            answer = answer,
-            host = "127.0.0.1",
-            port = 65530,
-            onAudio48k = {},
-            onVideoUnit = { _, _ -> },
-        )
-
-        var caught: Throwable? = null
-        val deferred = async(Dispatchers.IO) {
-            try {
-                session.connect(this, timeoutMs = 10_000L)
-            } catch (t: Throwable) {
-                caught = t
-                throw t
-            }
-        }
-        delay(80L)
-        deferred.cancel()
-        try {
-            deferred.await()
-        } catch (_: CancellationException) {
-        }
-        assertTrue(
-            "Cancelling ICE connect during hangup must throw CancellationException, got: $caught",
-            caught is CancellationException,
-        )
     }
 
     @Test

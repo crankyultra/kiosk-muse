@@ -22,9 +22,9 @@ Built on [nuitsjp's echo-muse](https://github.com/nuitsjp/echo-muse) and [Kurena
 - Row counts for schedule / on-this-day / sticky notes. Sticky notes hold multiple items, each deletable on its own (just ask in your main chat: "write ○○ on the sticky note", "delete ○○ from the sticky notes"). Notes survive app restarts. Text colour is adjustable, with smooth looping auto-scroll when there are many
 - News ticker, stock ticker, and three stock chart windows (all off by default). Symbols are comma-separated and editable; each chart picks its timeframe (1h to monthly) and line / Japanese candlesticks (red up, blue down)
 - Categorised settings (Manual / Settings / Call / Standby / Stocks / Camera & Security), language switch first
-- A built-in manual in settings with a linked table of contents in large text: how to talk to it, rearranging, asking for sticky notes, security settings, echo guard, and more
+- A built-in manual in settings with a linked table of contents in large text: how to talk to it, rearranging, asking for sticky notes, security settings, loop prevention and echo cancel, and more
 - Voice calls via "Hey Muse" or the "Tap to talk" button (the only call-start button). Caption size, silence timeout, and mic sensitivity are adjustable
-- Echo guard (off by default) for tablets that pick up Muse's own voice and loop; while on, you cannot interrupt Muse mid-sentence
+- Loop prevention (no barge-in, off by default) for tablets that pick up Muse's own voice and loop; while on, you cannot interrupt Muse mid-sentence. To interrupt, turn it off and try the echo-cancel experiment (call only) below it; with both on, loop prevention wins
 - Screen pinning from startup in both orientations; turn off "Always fullscreen" in settings to release
 - Front-camera "look / shoot" two-step photos, with Muse's reply read aloud
 - Security/watch mode (motion triggers a burst sent to your main chat, alarm on/off)

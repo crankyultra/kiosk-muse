@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import jp.nuits.muse.protocol.RealtimeVoiceCall
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -153,8 +154,70 @@ class AndroidMic24kCapture {
         AudioFormat.ENCODING_PCM_16BIT,
     ).coerceAtLeast(RealtimeVoiceCall.FRAME_BYTES * 8)
 
+    /** Which source the last opened record used, for the
+     *  detection log. */
+    var aecStatus: String = "not-opened"
+        private set
+
+    private var aecEffect: AcousticEchoCanceler? = null
+
+    /** layout89: release the AEC effect held for the
+     *  experiment record, if any. */
+    fun releaseEffects() {
+        try { aecEffect?.release() } catch (_: Exception) {}
+        aecEffect = null
+    }
+
+    /** layout89 echo experiment: open with
+     *  VOICE_COMMUNICATION + AcousticEchoCanceler only
+     *  (no NoiseSuppressor -- that is a suspect in the
+     *  layout87 wake-word breakage). Call-only; the
+     *  caller falls back to openRecord() on failure. */
+    @SuppressLint("MissingPermission")
+    fun openExperimentRecord(): AudioRecord {
+        releaseEffects()
+        val rec = AudioRecord(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            RealtimeVoiceCall.SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            minBuf * 2,
+        )
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec.release()
+            throw IllegalStateException("experiment record not initialized")
+        }
+        var aec = "aec=unavailable"
+        try {
+            if (AcousticEchoCanceler.isAvailable()) {
+                val fx = AcousticEchoCanceler.create(rec.audioSessionId)
+                if (fx != null) {
+                    fx.enabled = true
+                    aecEffect = fx
+                    aec = "aec=on"
+                }
+            }
+        } catch (_: Exception) {
+            aec = "aec=error"
+        }
+        aecStatus = "src=VOICE_COMMUNICATION " + aec
+        return rec
+    }
+
     @SuppressLint("MissingPermission")
     fun openRecord(): AudioRecord {
+        // layout88: the layout87 AEC experiment
+        // (VOICE_COMMUNICATION + AcousticEchoCanceler +
+        // NoiseSuppressor) is withdrawn. On the owner's
+        // tablet it broke Hey Muse wake-word detection and
+        // barge-in still did not work with the echo guard
+        // off, so the experiment cost the wake word without
+        // buying interruption. This single record feeds both
+        // wake-word detection and the call uplink, so wake
+        // reliability wins: back to the layout86-and-earlier
+        // sources with no platform effects attached. The
+        // echo-guard switch (uplink muting while Muse
+        // speaks) stays as the loop countermeasure.
         val sources = intArrayOf(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC,
@@ -169,12 +232,20 @@ class AndroidMic24kCapture {
                     minBuf * 2,
                 )
                 if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    aecStatus = "src=" + if (
+                        src == MediaRecorder.AudioSource.VOICE_RECOGNITION
+                    ) {
+                        "VOICE_RECOGNITION"
+                    } else {
+                        "MIC"
+                    }
                     return rec
                 }
                 rec.release()
             } catch (_: Exception) {
             }
         }
+        aecStatus = "open-failed"
         throw IllegalStateException("マイク初期化に失敗しました（RECORD_AUDIO権限を確認してください）")
     }
 

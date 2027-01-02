@@ -25,33 +25,18 @@ import java.util.Base64
 import java.util.UUID
 import kotlin.math.sqrt
 
-sealed class VoiceCallEvent {
-    data object Ready : VoiceCallEvent()
-    data class WorkingChanged(val working: Boolean) : VoiceCallEvent()
-    data class TranscriptDelta(val responseId: String?, val text: String) : VoiceCallEvent()
-    data class TranscriptDone(val responseId: String?, val text: String) : VoiceCallEvent()
-    data class AudioLevel(val micRms: Int, val speaking: Boolean) : VoiceCallEvent()
-    data object PlaybackFlushed : VoiceCallEvent()
-    data object InputSuppressed : VoiceCallEvent()
-}
-
-interface VoicePcmSource {
-    /** Reads the next 24 kHz mono PCM16LE frame (up to 1920 bytes = 960 samples). Null = EOF. */
-    suspend fun nextFrame(): ByteArray?
-    /** Queued pre-roll / startup backlog bytes, or null if live unqueued capture. */
-    fun backlogBytes(): Int? = null
-}
-
-interface VoicePcmSink {
-    /** Maximum bytes the hardware/playback queue holds. */
-    val queueCapacityBytes: Int
-    /** Currently queued unplayed bytes. */
-    val queuedBytes: Int
-    /** Enqueues 24 kHz mono PCM16LE bytes and returns total bytes currently queued. */
-    fun writePcm(pcm: ByteArray): Int
-    /** Immediately stops and discards queued audio, returning discarded byte count. */
-    fun flushPcm(): Int
-}
+// layout90: this is the local copy of the SDK voice call, kept so the
+// start record can carry thread_id for a destination side chat. All
+// surrounding types are the SDK's own (aliased to avoid clashing with
+// the same-named local protocol copies in this package), so the
+// service, PCM source/sink and silence timer are unchanged.
+private typealias SdkLinkSession = jp.nuits.muse.protocol.LinkSession
+private typealias SdkDuplexNoiseStream = jp.nuits.muse.protocol.DuplexNoiseStream
+private typealias SdkNoiseHeader = jp.nuits.muse.protocol.NoiseHeader
+private typealias SdkCallSilenceTimer = jp.nuits.muse.protocol.CallSilenceTimer
+private typealias SdkVoiceCallEvent = jp.nuits.muse.protocol.VoiceCallEvent
+private typealias SdkVoicePcmSource = jp.nuits.muse.protocol.VoicePcmSource
+private typealias SdkVoicePcmSink = jp.nuits.muse.protocol.VoicePcmSink
 
 class ReplyGate {
     companion object {
@@ -236,14 +221,22 @@ class ReplyGate {
 }
 
 internal class RealtimeVoiceCall(
-    private val session: LinkSession,
+    private val session: SdkLinkSession,
     private val deviceId: String,
-    private val silenceTimer: CallSilenceTimer,
+    private val silenceTimer: SdkCallSilenceTimer,
     private val screen: Boolean = true,
-    private val halfDuplex: Boolean = true,
+    /** layout94: live provider, read on every gate check so
+     *  toggling echo guard mid-call applies immediately.
+     *  True = half-duplex (mic gated while Muse speaks),
+     *  false = full-duplex (barge-in possible). */
+    private val halfDuplex: () -> Boolean = { true },
     private val overallTimeoutSec: Double = 300.0,
+    /** Destination side-chat ID (layout90). Null/empty = main chat,
+     *  in which case no thread_id is sent, exactly as before. The
+     *  value is never logged. */
+    private val threadId: String? = null,
     private val onRemoteCleanupFailed: ((callId: String, bodyBytes: ByteArray) -> Unit)? = null,
-    private val onEvent: (VoiceCallEvent) -> Unit = {},
+    private val onEvent: (SdkVoiceCallEvent) -> Unit = {},
 ) {
     companion object {
         const val SAMPLE_RATE = 24000
@@ -301,7 +294,7 @@ internal class RealtimeVoiceCall(
     private val replyGate = ReplyGate()
     private val lock = Any()
 
-    private var stream: DuplexNoiseStream? = null
+    private var stream: SdkDuplexNoiseStream? = null
     private var admissionSent = false
 
     @Volatile
@@ -331,12 +324,12 @@ internal class RealtimeVoiceCall(
 
     private sealed class HeldItem {
         data class Audio(val pcm: ByteArray) : HeldItem()
-        data class Event(val ev: VoiceCallEvent) : HeldItem()
+        data class Event(val ev: SdkVoiceCallEvent) : HeldItem()
     }
     private val waitingItems = mutableListOf<HeldItem>()
     private var waitingBytes = 0
 
-    private lateinit var sinkRef: VoicePcmSink
+    private lateinit var sinkRef: SdkVoicePcmSink
 
     private class InputGatedException : Exception()
 
@@ -361,7 +354,7 @@ internal class RealtimeVoiceCall(
         }
     }
 
-    suspend fun run(source: VoicePcmSource, sink: VoicePcmSink): String {
+    suspend fun run(source: SdkVoicePcmSource, sink: SdkVoicePcmSink): String {
         sinkRef = sink
         val startedMonoMs = System.currentTimeMillis()
         var endReason = "remote_end"
@@ -405,7 +398,7 @@ internal class RealtimeVoiceCall(
         val s = session.openStreamRequest(
             "POST",
             "/voice/realtime?call_id=$encodedId",
-            headers = listOf(NoiseHeader("Content-Type", "application/x-ndjson; charset=utf-8")),
+            headers = listOf(SdkNoiseHeader("Content-Type", "application/x-ndjson; charset=utf-8")),
         )
         stream = s
         val startRecord = JSONObject()
@@ -416,6 +409,7 @@ internal class RealtimeVoiceCall(
             .put("proactive_greeting_enabled", false)
             .apply {
                 if (!screen) put("screen", false)
+                if (!threadId.isNullOrEmpty()) put("thread_id", threadId)
             }
         admissionSent = true
         sendEvent(startRecord)
@@ -441,7 +435,7 @@ internal class RealtimeVoiceCall(
 
     private fun isMicGated(): Boolean {
         if (remoteEnded || heldByServer) return true
-        if (!halfDuplex) return false
+        if (!halfDuplex()) return false
         val hasQueuedAudible = synchronized(lock) { audibleFrames > 0 }
         val sinkActive = sinkRef.queuedBytes > 0
         return hasQueuedAudible || sinkActive || System.currentTimeMillis() < playingUntilMs
@@ -510,7 +504,7 @@ internal class RealtimeVoiceCall(
                 val sid = event.optString("session_id", "").trim()
                 if (sid.isEmpty()) throw IOException("Missing voice session_id")
                 ready.complete(Unit)
-                onEvent(VoiceCallEvent.Ready)
+                onEvent(jp.nuits.muse.protocol.VoiceCallEvent.Ready)
             }
             "hatch.voice.switch_input_hold" -> {
                 val h = event.optBoolean("held", false)
@@ -579,18 +573,18 @@ internal class RealtimeVoiceCall(
             "response.output_audio_transcript.delta" -> {
                 val delta = event.optString("delta", "")
                 if (delta.isNotEmpty()) {
-                    handleWords(VoiceCallEvent.TranscriptDelta(latestResponseId, delta))
+                    handleWords(jp.nuits.muse.protocol.VoiceCallEvent.TranscriptDelta(latestResponseId, delta))
                 }
             }
             "response.output_audio_transcript.done" -> {
                 if (event.has("transcript")) {
-                    handleWords(VoiceCallEvent.TranscriptDone(latestResponseId, event.optString("transcript", "")))
+                    handleWords(jp.nuits.muse.protocol.VoiceCallEvent.TranscriptDone(latestResponseId, event.optString("transcript", "")))
                 }
             }
         }
 
         var suppressed = false
-        val toEmit = mutableListOf<VoiceCallEvent>()
+        val toEmit = mutableListOf<SdkVoiceCallEvent>()
         synchronized(lock) {
             val wasHolding = replyGate.holding
             val prevItem = replyGate.item
@@ -613,7 +607,7 @@ internal class RealtimeVoiceCall(
             }
         }
         for (ev in toEmit) onEvent(ev)
-        if (suppressed) onEvent(VoiceCallEvent.InputSuppressed)
+        if (suppressed) onEvent(jp.nuits.muse.protocol.VoiceCallEvent.InputSuppressed)
 
         val pcm = extractAudioFromEvent(event)
         if (pcm != null && pcm.isNotEmpty()) {
@@ -645,11 +639,11 @@ internal class RealtimeVoiceCall(
     private fun updateWorkingLocked(workingNow: Boolean) {
         if (working != workingNow) {
             working = workingNow
-            onEvent(VoiceCallEvent.WorkingChanged(workingNow))
+            onEvent(jp.nuits.muse.protocol.VoiceCallEvent.WorkingChanged(workingNow))
         }
     }
 
-    private fun handleWords(ev: VoiceCallEvent) {
+    private fun handleWords(ev: SdkVoiceCallEvent) {
         var emitNow = false
         synchronized(lock) {
             when (replyGate.wordsVerdict()) {
@@ -671,7 +665,7 @@ internal class RealtimeVoiceCall(
             playbackQueue.addLast(QueuedFrame(part, audible))
             if (audible) {
                 audibleFrames += 1
-                if (halfDuplex) micEpoch += 1
+                if (halfDuplex()) micEpoch += 1
             }
             offset = end
         }
@@ -694,7 +688,7 @@ internal class RealtimeVoiceCall(
             flushed = playbackQueue.isNotEmpty() || sinkRef.queuedBytes > 0
             flushAllPlaybackLocked()
         }
-        if (flushed) onEvent(VoiceCallEvent.PlaybackFlushed)
+        if (flushed) onEvent(jp.nuits.muse.protocol.VoiceCallEvent.PlaybackFlushed)
     }
 
     private fun flushAllPlaybackLocked() {
@@ -729,7 +723,7 @@ internal class RealtimeVoiceCall(
         return hasOpenOrQueued || sinkRef.queuedBytes > 0 || System.currentTimeMillis() < playingUntilMs
     }
 
-    private suspend fun inputLoop(source: VoicePcmSource) {
+    private suspend fun inputLoop(source: SdkVoicePcmSource) {
         ready.await()
         val activity = SpeechActivity(FRAME_MS)
         var nextSendMs = System.currentTimeMillis()
@@ -750,7 +744,7 @@ internal class RealtimeVoiceCall(
 
             if (!eof && isMicGated()) {
                 activity.reset()
-                onEvent(VoiceCallEvent.AudioLevel(0, speaking = true))
+                onEvent(jp.nuits.muse.protocol.VoiceCallEvent.AudioLevel(0, speaking = true))
                 continue
             }
             while (isMicGated() && !remoteEnded) {
@@ -761,7 +755,7 @@ internal class RealtimeVoiceCall(
 
             val epochSnap = micEpoch
             val rms = pcmRms(rawFrame)
-            onEvent(VoiceCallEvent.AudioLevel(rms, speaking = isSpeakingOrResponseOpen()))
+            onEvent(jp.nuits.muse.protocol.VoiceCallEvent.AudioLevel(rms, speaking = isSpeakingOrResponseOpen()))
 
             if (activity.update(rms)) silenceTimer.speech()
 
@@ -801,7 +795,7 @@ internal class RealtimeVoiceCall(
                 val stillSpeaking = isSpeakingOrResponseOpen()
                 if (reportedSpeaking && !stillSpeaking) {
                     reportedSpeaking = false
-                    onEvent(VoiceCallEvent.AudioLevel(0, speaking = false))
+                    onEvent(jp.nuits.muse.protocol.VoiceCallEvent.AudioLevel(0, speaking = false))
                 }
                 delay(10L)
                 continue
@@ -821,7 +815,7 @@ internal class RealtimeVoiceCall(
             if (next.audible) {
                 playingUntilMs = maxOf(playingUntilMs, now + heldMs + SETTLE_MS)
                 reportedSpeaking = true
-                onEvent(VoiceCallEvent.AudioLevel(0, speaking = true))
+                onEvent(jp.nuits.muse.protocol.VoiceCallEvent.AudioLevel(0, speaking = true))
             }
         }
     }
@@ -867,7 +861,7 @@ internal class RealtimeVoiceCall(
                                 "POST",
                                 "/voice/end-call",
                                 body = bodyBytes!!,
-                                headers = listOf(NoiseHeader("Content-Type", "application/json")),
+                                headers = listOf(SdkNoiseHeader("Content-Type", "application/json")),
                                 timeoutMs = 4_500L,
                             )
                             if (status in 200..299) {
