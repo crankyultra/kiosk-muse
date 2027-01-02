@@ -17,6 +17,8 @@ Built on [nuitsjp's echo-muse](https://github.com/nuitsjp/echo-muse) and [Kurena
 
 ## Features
 
+This app itself was developed almost entirely by voice: talk to Muse, check on a real device, talk again.
+
 - Portrait and landscape standby that fits one screen: clock, weather, weekly forecast, next 2 hours, schedule, "on this day", sticky note
 - Free widget layout: double-tap for the layout panel, drag to move, size 50-200%, background colour and opacity, per-widget on/off. Portrait reorders by dragging
 - Row counts for schedule / on-this-day / sticky notes. Sticky notes hold multiple items, each deletable on its own (just ask in your main chat: "write ○○ on the sticky note", "delete ○○ from the sticky notes"). Notes survive app restarts. Text colour is adjustable, with smooth looping auto-scroll when there are many
@@ -25,6 +27,8 @@ Built on [nuitsjp's echo-muse](https://github.com/nuitsjp/echo-muse) and [Kurena
 - A built-in manual in settings with a linked table of contents in large text: how to talk to it, rearranging, asking for sticky notes, security settings, loop prevention and echo cancel, and more
 - Voice calls via "Hey Muse" or the "Tap to talk" button (the only call-start button). Caption size, silence timeout, and mic sensitivity are adjustable
 - Loop prevention (no barge-in, off by default) for tablets that pick up Muse's own voice and loop; while on, you cannot interrupt Muse mid-sentence. To interrupt, turn it off and try the echo-cancel experiment (call only) below it; with both on, loop prevention wins
+- Calls are audio-only; the video path was removed, so captions always show
+- The destination chat can be switched from your main chat or a side chat, without touching the device
 - Screen pinning from startup in both orientations; turn off "Always fullscreen" in settings to release
 - Front-camera "look / shoot" two-step photos, with Muse's reply read aloud
 - Security/watch mode (motion triggers a burst sent to your main chat, alarm on/off)
